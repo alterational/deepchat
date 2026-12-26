@@ -55,6 +55,10 @@ export const createAuth = (config: AuthConfig) => {
   }
 
   const recordFailure = (ip: string, now: number): void => {
+    // 来源 IP 可轮换伪造，失败记录 Map 若不设防会无限增长；到上限就整表清掉
+    if (failures.size > 8192) {
+      failures.clear()
+    }
     const record = failures.get(ip) ?? { count: 0, until: 0 }
     record.count += 1
     if (record.count >= MAX_FAILURES) {
@@ -64,21 +68,31 @@ export const createAuth = (config: AuthConfig) => {
     failures.set(ip, record)
   }
 
+  /**
+   * 安全加固 fork：令牌绑定当前口令的指纹。
+   * 旧实现只签「过期时间」，轮换 APP_PASSWORD 不撤销已发出的 30 天令牌；
+   * 现在签名里带口令指纹，换口令重启后旧令牌一律失效（需重新登录一次）。
+   */
+  const passwordVersion = sign(config.secret, `pwv:${config.password}`).slice(0, 16)
+
   const issueToken = (now: number): string => {
     const expires = String(now + MAX_AGE_SECONDS * 1000)
-    return `${expires}.${sign(config.secret, expires)}`
+    return `${expires}.${passwordVersion}.${sign(config.secret, `${expires}.${passwordVersion}`)}`
   }
 
   const verifyToken = (token: string, now: number): boolean => {
-    const [expires, signature] = token.split('.')
-    if (!expires || !signature) {
+    const [expires, version, signature] = token.split('.')
+    if (!expires || !version || !signature) {
+      return false
+    }
+    if (!safeEqual(version, passwordVersion)) {
       return false
     }
     const expiry = Number(expires)
     if (!Number.isSafeInteger(expiry) || expiry <= now) {
       return false
     }
-    return safeEqual(signature, sign(config.secret, expires))
+    return safeEqual(signature, sign(config.secret, `${expires}.${version}`))
   }
 
   const readCookie = (header: string | null): string | null => {

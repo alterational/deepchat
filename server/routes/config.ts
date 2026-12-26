@@ -6,6 +6,7 @@
  */
 import type { DatabaseSync } from 'node:sqlite'
 import { HttpError, assertCleanText, readJson } from '../http.ts'
+import { assertSafeOutboundUrl, normalizeOrigin } from '../urlGuard.ts'
 import { normalizeEfforts } from '../reasoning.ts'
 import { isSearchConfigured, readSearchConfig } from '../search.ts'
 import {
@@ -28,7 +29,7 @@ type EndpointRow = {
 }
 
 const keyHint = (key: string): string =>
-  key.length <= 8 ? '••••' : `${key.slice(0, 3)}…${key.slice(-4)}`
+  key.length <= 8 ? '••••' : `……${key.slice(-2)}`
 
 const presentEndpoint = (row: EndpointRow) => ({
   id: row.id,
@@ -41,7 +42,7 @@ const presentEndpoint = (row: EndpointRow) => ({
   builtin: row.builtin === 1,
 })
 
-const upsertEndpoint = (
+const upsertEndpoint = async (
   db: DatabaseSync,
   body: {
     id?: unknown
@@ -51,16 +52,14 @@ const upsertEndpoint = (
     dialect?: unknown
     capabilities?: unknown
   }
-): string => {
+): Promise<string> => {
   if (typeof body.id !== 'string' || body.id === '') {
     throw new HttpError(400, 'id is required')
   }
   if (typeof body.name !== 'string' || typeof body.origin !== 'string') {
     throw new HttpError(400, 'name and origin are required')
   }
-  if (!/^https?:\/\//.test(body.origin)) {
-    throw new HttpError(400, 'origin must start with http:// or https://')
-  }
+  const origin = normalizeOrigin(body.origin)
   const dialect =
     body.dialect === 'anthropic' || body.dialect === 'openai' ? body.dialect : 'deepseek'
   const capabilities = JSON.stringify(body.capabilities ?? {})
@@ -86,9 +85,23 @@ const upsertEndpoint = (
     return body.id
   }
 
-  // apiKey 缺省表示「保持不变」，空字符串才是清空
-  const apiKey =
-    typeof body.apiKey === 'string' ? body.apiKey : (current?.api_key ?? '')
+  // 安全加固 fork：origin 只允许 https 且不得指向私网/环回/链路本地地址（F5）
+  await assertSafeOutboundUrl(origin, 'origin')
+
+  // 安全加固 fork（切断 F1 利用链）：apiKey 缺省只在 origin 不变时表示「保持不变」；
+  // origin 一旦变更又没重新填 Key，就清空存好的 Key —— 换地址必须重填密钥，
+  // 会话被劫持后无法再把存好的 Key 借道送往任意攻击者服务器。
+  let apiKey: string
+  if (typeof body.apiKey === 'string') {
+    apiKey = body.apiKey
+  } else if (current && normalizeOrigin(current.origin) !== origin) {
+    apiKey = ''
+    process.stderr.write(
+      `[config] endpoint ${body.id} origin changed; stored API key cleared (re-entry required)\n`
+    )
+  } else {
+    apiKey = current?.api_key ?? ''
+  }
 
   db.prepare(
     `insert into endpoints (id, name, origin, api_key, dialect, capabilities)
@@ -99,7 +112,7 @@ const upsertEndpoint = (
        api_key = excluded.api_key,
        dialect = excluded.dialect,
        capabilities = excluded.capabilities`
-  ).run(body.id, body.name, body.origin.replace(/\/+$/, ''), apiKey, dialect, capabilities)
+  ).run(body.id, body.name, origin, apiKey, dialect, capabilities)
   return body.id
 }
 
@@ -230,7 +243,7 @@ export const configRoutes = ({ db }: { db: DatabaseSync }) => ({
   }),
 
   saveEndpoint: async (req: Request) =>
-    ({ id: upsertEndpoint(db, await readJson(req)) }),
+    ({ id: await upsertEndpoint(db, await readJson(req)) }),
 
   saveModel: async (req: Request) =>
     ({ id: upsertModel(db, await readJson(req)) }),

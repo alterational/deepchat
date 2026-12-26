@@ -9,9 +9,17 @@ services:
     # build: .
     container_name: deepchat
     restart: unless-stopped
-    # 内网直连用；公网经 NPM 反代到同一端口，因此这里必须监听全部接口
+    # 安全加固 fork：只绑环回，公网必须经前置反代（TLS+外层登录）进入
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
+    user: "1000:1000"
+    command: ["sh", "-c", "umask 077 && exec node server/index.ts"]
+    mem_limit: 384m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     environment:
       # 访问密码：必填，建议 20 位以上随机串
       APP_PASSWORD: "${APP_PASSWORD:?APP_PASSWORD is required}"

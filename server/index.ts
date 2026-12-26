@@ -15,6 +15,7 @@ import { HttpError, json, readJson, remoteAddressOf, sendResponse, toRequest } f
 import { createRouter } from './router.ts'
 import { createStaticHandler } from './static.ts'
 import { chatRoutes } from './routes/chat.ts'
+import { assertSafeOutboundUrl, normalizeOrigin } from './urlGuard.ts'
 import { configRoutes } from './routes/config.ts'
 import { sessionRoutes } from './routes/sessions.ts'
 import { formatHits, readSearchConfig, runSearch, writeSearchConfig, isSearchConfigured, type SearchConfig } from './search.ts'
@@ -47,6 +48,56 @@ const auth = createAuth({ password: PASSWORD, secret: readFileSync(secretPath, '
 const sessions = sessionRoutes({ db, filesDir })
 const chat = chatRoutes({ db })
 const config = configRoutes({ db })
+
+// 安全加固 fork：启动时复检旧库中已存的地址（升级前写入的数据不会自动变安全）。
+// 校验不过的非内置端点清空已存 Key（迫使重填）；内置 DeepSeek 端点则把 origin
+// 重置回官方 https 地址。仅 DNS 临时解析失败不清空，避免断网启动误伤配置。
+{
+  const rows = db.prepare(`select id, origin, builtin from endpoints`).all() as Array<{
+    id: string
+    origin: string
+    builtin: number
+  }>
+  for (const row of rows) {
+    try {
+      await assertSafeOutboundUrl(row.origin, 'origin')
+    } catch (error) {
+      const message = error instanceof Error ? error.message : ''
+      if (message.includes('does not resolve')) {
+        process.stderr.write(`[warn] endpoint ${row.id} origin does not resolve at startup; keeping stored key\n`)
+        continue
+      }
+      db.prepare(`update endpoints set api_key = '' where id = ?`).run(row.id)
+      if (row.builtin === 1) {
+        db.prepare(`update endpoints set origin = 'https://api.deepseek.com' where id = ?`).run(row.id)
+      }
+      process.stderr.write(`[config] endpoint ${row.id} origin failed outbound validation; stored API key cleared\n`)
+    }
+  }
+  const storedSearch = readSearchConfig(db)
+  for (const [field, value] of [
+    ['search url', storedSearch.url],
+    ['fetch url', storedSearch.fetchUrl],
+  ] as const) {
+    if (value.trim() === '') {
+      continue
+    }
+    try {
+      await assertSafeOutboundUrl(value, field)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : ''
+      if (message.includes('does not resolve')) {
+        process.stderr.write(`[warn] ${field} does not resolve at startup; keeping stored search key\n`)
+        continue
+      }
+      if (storedSearch.apiKey !== '') {
+        writeSearchConfig(db, { ...storedSearch, apiKey: '' })
+        process.stderr.write('[config] search config failed outbound validation; stored search API key cleared\n')
+      }
+      break
+    }
+  }
+}
 
 if (!auth.enabled) {
   process.stderr.write('[warn] APP_PASSWORD is empty; authentication is disabled\n')
@@ -83,7 +134,13 @@ const router = createRouter()
 
 // ---- 认证 ----
 router.post('/api/auth', async ({ req }) => {
-  const body = (await req.json().catch(() => ({}))) as { password?: unknown }
+  // 安全加固 fork：登录体按 16KB 硬顶流式读取，不再无上限读入内存（F7）
+  const body = await readJson<{ password?: unknown }>(req, 16 * 1024).catch((error: unknown) => {
+    if (error instanceof HttpError && error.status === 413) {
+      throw error
+    }
+    return {} as { password?: unknown }
+  })
   const password = typeof body.password === 'string' ? body.password : ''
   const result = auth.login(password, clientIp(req), Date.now())
   if (!result.ok) {
@@ -222,6 +279,20 @@ router.post('/api/config/search', async ({ req }) => {
   if (next.enabled && next.url === '') {
     throw new HttpError(400, 'url is required when search is enabled')
   }
+  // 安全加固 fork：保存前复检地址；搜索服务地址变更且未重填 Key 时清空已存 Key（F1/F5）
+  if (next.url.trim() !== '') {
+    await assertSafeOutboundUrl(next.url, 'search url')
+  }
+  if (next.fetchUrl.trim() !== '') {
+    await assertSafeOutboundUrl(next.fetchUrl, 'fetch url')
+  }
+  const searchTargetChanged =
+    normalizeOrigin(next.url) !== normalizeOrigin(current.url) ||
+    normalizeOrigin(next.fetchUrl) !== normalizeOrigin(current.fetchUrl)
+  if (typeof body.apiKey !== 'string' && searchTargetChanged && next.apiKey !== '') {
+    next.apiKey = ''
+    process.stderr.write('[config] search service url changed; stored search API key cleared (re-entry required)\n')
+  }
   writeSearchConfig(db, next)
   return json({ ok: true })
 })
@@ -284,6 +355,9 @@ const handle = async (req: Request): Promise<Response> => {
     return serveStatic(url, req)
   }
   if (url.pathname.startsWith('/api/auth')) {
+    // 安全加固 fork：登录/登出是状态变更，同样要求自定义头（前端登录请求本就带），堵登录 CSRF。
+    // GET 在 requireCustomHeader 内部放行。
+    requireCustomHeader(req)
     return routeApi(req, url)
   }
   if (!auth.authenticated(req.headers.get('cookie'), Date.now())) {
