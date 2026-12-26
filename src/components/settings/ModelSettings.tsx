@@ -162,8 +162,8 @@ export const ModelSettings = () => {
                   <button
                     type="button"
                     className={styles.dangerButton}
-                    disabled={busy || endpoint.builtin}
-                    title={endpoint.builtin ? t('settingsBuiltinCannotDelete') : undefined}
+                    disabled={busy || endpoints.length <= 1}
+                    title={endpoints.length <= 1 ? t('settingsLastEndpointCannotDelete') : undefined}
                     onClick={() => void run(() => deleteEndpoint(endpoint.id))}
                   >
                     {t('delete')}
@@ -420,7 +420,7 @@ const ProviderEditor = ({
                 data-expanded={expanded ? '' : undefined}
               >
                 <div className={styles.modelRow}>
-                  {/* 列序：模型 id / 展开 / 显示名 / 测试连接 / 删除 / 启用开关 */}
+                  {/* 列序：模型 id / 展开 / 显示名 / 设为默认 / 测试连接 / 删除 / 启用开关 */}
                   <input
                     className={styles.modelIdInput}
                     value={model.model}
@@ -449,6 +449,19 @@ const ProviderEditor = ({
                     aria-label={t('settingsModelName')}
                     placeholder={t('settingsModelNamePlaceholder')}
                   />
+                  {model.isDefault ? (
+                    <span className={styles.defaultBadge}>{t('settingsIsDefaultModel')}</span>
+                  ) : (
+                    <button
+                      type="button"
+                      className={styles.secondaryButton}
+                      disabled={busy || !model.enabled}
+                      title={!model.enabled ? t('settingsDisabledCannotBeDefault') : undefined}
+                      onClick={() => void run(() => setDefaultModel(model.id))}
+                    >
+                      {t('settingsSetDefaultModel')}
+                    </button>
+                  )}
                   {/* 测试连接按模型进行：同一端点的不同模型可用性并不相同 */}
                   <button
                     type="button"

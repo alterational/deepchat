@@ -1310,10 +1310,11 @@ export const chatRoutes = ({ db }: { db: DatabaseSync }) => {
       }
 
       const instruction =
-        '为下面这段对话起一个标题：不超过 12 个汉字（英文不超过 6 个单词），' +
-        '不要引号、句号或「标题：」之类的前缀，直接输出标题本身。\n\n' +
-        `用户：${question}\n` +
-        (answer === '' ? '' : `助手：${answer}\n`)
+        'Write a short title for the conversation below. Reply in the SAME language as the user\'s message. ' +
+        'At most 6 words if the user wrote in English, at most 12 CJK characters if the user wrote in Chinese, ' +
+        '40 characters max overall. No quotes, no trailing period, no "Title:" prefix. Output only the title.\n\n' +
+        `User: ${question}\n` +
+        (answer === '' ? '' : `Assistant: ${answer}\n`)
 
       const isOpenAI = endpoint.dialect === 'openai'
       const target = isOpenAI
@@ -1365,12 +1366,38 @@ export const chatRoutes = ({ db }: { db: DatabaseSync }) => {
       }
 
       const title = raw
-        .replace(/^[\s"'「『《]+|[\s"'」』》。.!！?？]+$/g, '')
-        .replace(/^(标题|题目|Title)\s*[:：]\s*/i, '')
         .split('\n')[0]
         .trim()
+        .replace(/^(标题|题目|Title)\s*[:：]\s*/i, '')
+        .replace(/^[\s"'「『《]+|[\s"'」』》。.!！?？]+$/g, '')
+        .trim()
         .slice(0, 40)
-      return { title: title === '' ? null : title }
+      if (title === '') {
+        return { title: null }
+      }
+      const hasCjk = (text: string): boolean => /[\u3400-\u9fff\uf900-\ufaff]/.test(text)
+      if (hasCjk(title) && !hasCjk(body.userText)) {
+        const firstLine =
+          body.userText
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .find((line) => line !== '') ?? ''
+        if (firstLine === '') {
+          return { title: null }
+        }
+        const sentenceMatch = firstLine.match(/^.+?[.!?](?=\s|$)/)
+        const candidate = (sentenceMatch ? sentenceMatch[0] : firstLine)
+          .replace(/[.!?]+$/, '')
+          .trim()
+        if (candidate.length <= 40) {
+          return { title: candidate === '' ? null : candidate }
+        }
+        const clipped = candidate.slice(0, 40)
+        const lastSpace = clipped.lastIndexOf(' ')
+        const fallback = (lastSpace >= 20 ? clipped.slice(0, lastSpace) : clipped).trim()
+        return { title: fallback === '' ? null : fallback }
+      }
+      return { title }
     },
 
     /**

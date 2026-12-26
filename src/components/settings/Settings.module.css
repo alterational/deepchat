@@ -104,6 +104,25 @@
   line-height: 22px;
 }
 
+.labelRow {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.defaultBadge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border: 1px solid var(--dsw-alias-brand-primary);
+  border-radius: 10px;
+  color: var(--dsw-alias-brand-text);
+  font-size: 12px;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
 .uploadButton {
   padding: 0 13px;
 }

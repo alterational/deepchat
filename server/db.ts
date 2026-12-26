@@ -13,6 +13,8 @@ import path from 'node:path'
 
 /** 内置默认人设，对应原项目里硬编码的那条 system prompt */
 export const DEFAULT_PERSONA_ID = '__default__'
+export const DEFAULT_PERSONA_SETTING_KEY = 'default_persona_id'
+export const BUILTIN_ENDPOINT_REMOVED_KEY = 'builtin_endpoint_removed'
 
 const SCHEMA = `
 pragma journal_mode = WAL;
@@ -134,10 +136,40 @@ export const openDatabase = (dataDir: string): DatabaseSync => {
   const db = new DatabaseSync(path.join(dataDir, 'app.db'))
   db.exec(SCHEMA)
   migrate(db)
-  db.prepare(
-    `insert or ignore into personas (id, name, prompt, builtin, position) values (?, ?, ?, 1, 0)`
-  ).run(DEFAULT_PERSONA_ID, '默认', DEFAULT_PERSONA_PROMPT)
+  const personaCount = db.prepare(`select count(*) as count from personas`).get() as {
+    count: number
+  }
+  if (personaCount.count === 0) {
+    db.prepare(
+      `insert into personas (id, name, prompt, builtin, position) values (?, ?, ?, 1, 0)`
+    ).run(DEFAULT_PERSONA_ID, '默认', DEFAULT_PERSONA_PROMPT)
+  }
   return db
+}
+
+/** 解析当前默认人设：优先读 settings.default_persona_id（若仍存在），其次 __default__，最后按 position, name 取第一条 */
+export const resolveDefaultPersonaId = (db: DatabaseSync): string => {
+  const configured = db
+    .prepare(`select value from settings where key = ?`)
+    .get(DEFAULT_PERSONA_SETTING_KEY) as { value: string } | undefined
+  if (configured?.value) {
+    const exists = db
+      .prepare(`select id from personas where id = ?`)
+      .get(configured.value) as { id: string } | undefined
+    if (exists) {
+      return exists.id
+    }
+  }
+  const builtin = db
+    .prepare(`select id from personas where id = ?`)
+    .get(DEFAULT_PERSONA_ID) as { id: string } | undefined
+  if (builtin) {
+    return builtin.id
+  }
+  const first = db
+    .prepare(`select id from personas order by position, name limit 1`)
+    .get() as { id: string } | undefined
+  return first?.id ?? DEFAULT_PERSONA_ID
 }
 
 /** 已有列清单，用于判断是否需要补列 */
@@ -196,7 +228,13 @@ export type SeedConfig = {
 export const seedEndpoints = (db: DatabaseSync, seed: SeedConfig): void => {
   const apiKey = seed.deepseekApiKey?.trim() ?? ''
 
-  // 官方 DeepSeek 端点始终保留：没有它，「深度思考」回落与语音都没有归属。
+  const removed = db
+    .prepare(`select value from settings where key = ?`)
+    .get(BUILTIN_ENDPOINT_REMOVED_KEY) as { value: string } | undefined
+  if (removed?.value === '1') {
+    return
+  }
+
   // 已有 endpoints 行时只补官方端点，不动用户自己的配置。
   const hasOfficial = db
     .prepare(`select count(*) as count from endpoints where builtin = 1`)
@@ -325,7 +363,7 @@ export const saveSession = (db: DatabaseSync, session: StoredSession): void => {
       session.title ?? '',
       Math.trunc(session.createdAt),
       Math.trunc(session.updatedAt),
-      session.personaId ?? DEFAULT_PERSONA_ID,
+      session.personaId ?? resolveDefaultPersonaId(db),
       session.modelId ?? null,
       typeof session.rootMessageId === 'string' ? session.rootMessageId : null,
       rootIsNull ? 1 : 0

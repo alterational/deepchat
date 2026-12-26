@@ -10,10 +10,12 @@ import { assertSafeOutboundUrl, normalizeOrigin } from '../urlGuard.ts'
 import { normalizeEfforts } from '../reasoning.ts'
 import { isSearchConfigured, readSearchConfig } from '../search.ts'
 import {
-  DEFAULT_PERSONA_ID,
+  BUILTIN_ENDPOINT_REMOVED_KEY,
+  DEFAULT_PERSONA_SETTING_KEY,
   listEndpoints,
   listModels,
   listPersonas,
+  resolveDefaultPersonaId,
   transaction,
   type FileRow,
 } from '../db.ts'
@@ -196,9 +198,6 @@ const upsertPersona = (db: DatabaseSync, body: Record<string, unknown>): string 
   if (typeof body.id !== 'string' || body.id === '') {
     throw new HttpError(400, 'id is required')
   }
-  if (body.id === DEFAULT_PERSONA_ID) {
-    throw new HttpError(400, 'the default persona cannot be overwritten')
-  }
   if (typeof body.name !== 'string' || typeof body.prompt !== 'string') {
     throw new HttpError(400, 'name and prompt are required')
   }
@@ -275,15 +274,25 @@ export const configRoutes = ({ db }: { db: DatabaseSync }) => ({
     ({ id: upsertPersona(db, await readJson(req)) }),
 
   deletePersona: (id: string) => {
-    if (id === DEFAULT_PERSONA_ID) {
+    const target = db.prepare(`select id from personas where id = ?`).get(id) as
+      | { id: string }
+      | undefined
+    if (!target) {
+      throw new HttpError(404, 'persona not found')
+    }
+    const resolvedDefault = resolveDefaultPersonaId(db)
+    if (id === resolvedDefault) {
       throw new HttpError(400, 'the default persona cannot be deleted')
     }
-    db.prepare(`delete from personas where id = ?`).run(id)
-    // 引用该人设的会话退回默认
-    db.prepare(`update sessions set persona_id = ? where persona_id = ?`).run(
-      DEFAULT_PERSONA_ID,
-      id
-    )
+    const total = db.prepare(`select count(*) as count from personas`).get() as { count: number }
+    if (total.count <= 1) {
+      throw new HttpError(400, 'the last persona cannot be deleted')
+    }
+    transaction(db, () => {
+      db.prepare(`delete from personas where id = ?`).run(id)
+      // 引用该人设的会话退回当前默认人设
+      db.prepare(`update sessions set persona_id = ? where persona_id = ?`).run(resolvedDefault, id)
+    })
     return { ok: true }
   },
 
@@ -308,19 +317,40 @@ export const configRoutes = ({ db }: { db: DatabaseSync }) => ({
   /**
    * 删除端点，连带它的模型。
    *
-   * 模型表对 endpoints 有外键级联，但这里显式删除。会话的 model_id 同样保留为
-   * 悬空值，由前端识别为「模型已不可用」并禁用发送，等用户重新选择。
+   * 至少保留一个端点；内置端点删除后写入 tombstone，防止重启重新播种。
+   * 若被删模型里含有全局默认模型，自动将剩余第一个启用的模型设为默认。
    */
   deleteEndpoint: (id: string) => {
-    const target = db.prepare(`select builtin from endpoints where id = ?`).get(id) as
-      | { builtin: number }
+    const target = db.prepare(`select id, builtin from endpoints where id = ?`).get(id) as
+      | { id: string; builtin: number }
       | undefined
-    if (target?.builtin === 1) {
-      throw new HttpError(400, 'the built-in DeepSeek endpoint cannot be deleted')
+    if (!target) {
+      throw new HttpError(404, 'endpoint not found')
+    }
+    const total = db.prepare(`select count(*) as count from endpoints`).get() as { count: number }
+    if (total.count <= 1) {
+      throw new HttpError(400, 'at least one endpoint must remain')
     }
     transaction(db, () => {
+      const deletedDefault = db
+        .prepare(`select 1 from models where endpoint_id = ? and is_default = 1 limit 1`)
+        .get(id)
       db.prepare(`delete from models where endpoint_id = ?`).run(id)
       db.prepare(`delete from endpoints where id = ?`).run(id)
+      if (target.builtin === 1) {
+        db.prepare(
+          `insert into settings (key, value) values (?, '1')
+           on conflict(key) do update set value = excluded.value`
+        ).run(BUILTIN_ENDPOINT_REMOVED_KEY)
+      }
+      if (deletedDefault) {
+        const next = db
+          .prepare(`select id from models where enabled = 1 order by position, name limit 1`)
+          .get() as { id: string } | undefined
+        if (next) {
+          db.prepare(`update models set is_default = 1 where id = ?`).run(next.id)
+        }
+      }
     })
     return { ok: true }
   },
@@ -329,6 +359,14 @@ export const configRoutes = ({ db }: { db: DatabaseSync }) => ({
     const body = await readJson<{ key?: unknown; value?: unknown }>(req)
     if (typeof body.key !== 'string' || typeof body.value !== 'string') {
       throw new HttpError(400, 'key and value are required')
+    }
+    if (body.key === DEFAULT_PERSONA_SETTING_KEY) {
+      const target = db.prepare(`select id from personas where id = ?`).get(body.value) as
+        | { id: string }
+        | undefined
+      if (!target) {
+        throw new HttpError(404, 'persona not found')
+      }
     }
     db.prepare(
       `insert into settings (key, value) values (?, ?)

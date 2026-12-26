@@ -54,11 +54,13 @@ export type ModelConfig = {
 
 /** 内置默认人设的 id，与服务端一致 */
 export const DEFAULT_PERSONA_ID = '__default__'
+export const DEFAULT_PERSONA_SETTING_KEY = 'default_persona_id'
 
 type ConfigState = {
   personas: Persona[]
   endpoints: Endpoint[]
   models: ModelConfig[]
+  settings: Record<string, string>
   /** 兜底搜索是否配好；决定「智能搜索」按钮是否可用 */
   searchConfigured: boolean
   loaded: boolean
@@ -68,6 +70,7 @@ export const useConfig = create<ConfigState>(() => ({
   personas: [],
   endpoints: [],
   models: [],
+  settings: {},
   searchConfigured: false,
   loaded: false,
 }))
@@ -77,9 +80,15 @@ export const loadConfig = async (): Promise<void> => {
     personas: Persona[]
     endpoints: Endpoint[]
     models: ModelConfig[]
+    settings?: Record<string, string>
     searchConfigured?: boolean
   }>('/api/config')
-  useConfig.setState({ ...data, searchConfigured: data.searchConfigured === true, loaded: true })
+  useConfig.setState({
+    ...data,
+    settings: data.settings ?? {},
+    searchConfigured: data.searchConfigured === true,
+    loaded: true,
+  })
 }
 
 /** 配置改动后重新拉取，保持本地副本与服务端一致 */
@@ -87,8 +96,34 @@ export const reloadConfig = async (): Promise<void> => {
   await loadConfig().catch(() => {})
 }
 
-export const personaById = (id: string | undefined): Persona | undefined =>
-  useConfig.getState().personas.find((item) => item.id === (id ?? DEFAULT_PERSONA_ID))
+/** 解析当前默认人设 id：优先 settings.default_persona_id（若存在），其次 __default__，最后按 position, name 取第一条 */
+export const resolveDefaultPersonaIdFrom = (
+  personas: Persona[],
+  settings: Record<string, string>
+): string => {
+  const configured = settings[DEFAULT_PERSONA_SETTING_KEY]
+  if (configured && personas.some((item) => item.id === configured)) {
+    return configured
+  }
+  if (personas.some((item) => item.id === DEFAULT_PERSONA_ID)) {
+    return DEFAULT_PERSONA_ID
+  }
+  const sorted = [...personas].sort(
+    (a, b) => a.position - b.position || a.name.localeCompare(b.name)
+  )
+  return sorted[0]?.id ?? DEFAULT_PERSONA_ID
+}
+
+export const defaultPersonaId = (): string => {
+  const { personas, settings } = useConfig.getState()
+  return resolveDefaultPersonaIdFrom(personas, settings)
+}
+
+export const personaById = (id: string | undefined): Persona | undefined => {
+  const { personas, settings } = useConfig.getState()
+  const targetId = id ?? resolveDefaultPersonaIdFrom(personas, settings)
+  return personas.find((item) => item.id === targetId)
+}
 
 /**
  * 从给定列表里解析模型：优先按 id，其次默认模型，最后第一个可用模型。
@@ -146,6 +181,14 @@ export const savePersona = async (persona: {
 
 export const deletePersona = async (id: string): Promise<void> => {
   await sendEmpty(`/api/config/personas/${encodeURIComponent(id)}`, 'DELETE')
+  await reloadConfig()
+}
+
+export const setDefaultPersona = async (id: string): Promise<void> => {
+  await sendJson('/api/config/settings', 'POST', {
+    key: DEFAULT_PERSONA_SETTING_KEY,
+    value: id,
+  })
   await reloadConfig()
 }
 

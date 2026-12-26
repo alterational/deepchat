@@ -12,7 +12,7 @@ import {
   useUploads,
 } from '../attachments.js'
 import { useSettings } from '../settings.js'
-import { DEFAULT_PERSONA_ID, endpointById, personaById, resolveModel, useConfig } from '../server/config.js'
+import { defaultPersonaId, endpointById, personaById, resolveModel, useConfig } from '../server/config.js'
 import type { ModelConfig } from '../server/config.js'
 import { sendJson } from '../server/http.js'
 import { appendBranch, getVisibleMessages, normalizeSession, selectVersion } from './branches.js'
@@ -54,9 +54,9 @@ const MODEL: ChatModel = 'deepseek-flash'
  */
 const SYSTEM_PROMPT = '该助手为DeepSeek，由深度求索公司创造。'
 
-/** 解析会话使用的人设 prompt；找不到时回落到默认文案 */
+/** 解析会话使用的人设 prompt；找不到时回落到当前默认人设或兜底文案 */
 const resolveSystemPrompt = (session: Session | undefined): string => {
-  const persona = personaById(session?.personaId)
+  const persona = personaById(session?.personaId) ?? personaById(undefined)
   const prompt = persona?.prompt?.trim()
   return prompt && prompt !== '' ? prompt : SYSTEM_PROMPT
 }
@@ -543,6 +543,7 @@ export const replaceHistory = async (write: () => Promise<void>): Promise<number
 
 export const newChat = () => {
   if (!get().importingHistory) {
+    usePendingSelection.setState({ personaId: null, modelId: null })
     set({ activeId: null })
     trimSessionCache()
   }
@@ -697,6 +698,11 @@ export const sendMessage = (targetSessionId: string | null) => {
   if (sessionId === null) {
     // 新对话期间用户可能已在输入框里选好模型与人设，创建会话时带上
     const pending = usePendingSelection.getState()
+    const personas = useConfig.getState().personas
+    const pendingPersonaId =
+      pending.personaId && personas.some((item) => item.id === pending.personaId)
+        ? pending.personaId
+        : null
     const session: Session = {
       id: createId(),
       title: '',
@@ -704,7 +710,7 @@ export const sendMessage = (targetSessionId: string | null) => {
       updatedAt: now,
       messages: [],
       rootMessageId: null,
-      personaId: pending.personaId ?? DEFAULT_PERSONA_ID,
+      personaId: pendingPersonaId ?? defaultPersonaId(),
       modelId: pending.modelId,
     }
     // 选择已经落到会话上，清掉待创建状态，避免影响下一个新对话
