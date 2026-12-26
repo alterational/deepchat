@@ -109,6 +109,7 @@ export type SessionRow = {
   updated_at: number
   persona_id: string
   model_id: string | null
+  reasoning_level?: string | null
   root_message_id: string | null
   root_is_null: number
 }
@@ -185,6 +186,11 @@ const columnsOf = (db: DatabaseSync, table: string): Set<string> =>
  * 因此这里显式补齐；已存在的列跳过。
  */
 const migrate = (db: DatabaseSync): void => {
+  const sessions = columnsOf(db, 'sessions')
+  if (!sessions.has('reasoning_level')) {
+    db.exec(`alter table sessions add column reasoning_level text`)
+  }
+
   const endpoints = columnsOf(db, 'endpoints')
   if (!endpoints.has('builtin')) {
     db.exec(`alter table endpoints add column builtin integer not null default 0`)
@@ -336,6 +342,7 @@ export type StoredSession = {
   updatedAt: number
   personaId: string
   modelId: string | null
+  reasoningLevel?: string | null
   messages: unknown[]
   rootMessageId?: string | null
 }
@@ -355,6 +362,7 @@ export const loadSession = (db: DatabaseSync, id: string): StoredSession | undef
     updatedAt: row.updated_at,
     personaId: row.persona_id,
     modelId: row.model_id,
+    ...(row.reasoning_level ? { reasoningLevel: row.reasoning_level } : {}),
     messages: messages.map((message) => JSON.parse(message.payload) as unknown),
     // undefined 表示线性列表，null 表示空会话；两者语义不同，必须原样还原
     rootMessageId: row.root_is_null === 1 ? null : (row.root_message_id ?? undefined),
@@ -367,13 +375,14 @@ export const saveSession = (db: DatabaseSync, session: StoredSession): void => {
     const rootIsNull = session.rootMessageId === null
     db.prepare(
       `insert into sessions
-         (id, title, created_at, updated_at, persona_id, model_id, root_message_id, root_is_null)
-       values (?, ?, ?, ?, ?, ?, ?, ?)
+         (id, title, created_at, updated_at, persona_id, model_id, reasoning_level, root_message_id, root_is_null)
+       values (?, ?, ?, ?, ?, ?, ?, ?, ?)
        on conflict(id) do update set
          title = excluded.title,
          updated_at = excluded.updated_at,
          persona_id = excluded.persona_id,
          model_id = excluded.model_id,
+         reasoning_level = excluded.reasoning_level,
          root_message_id = excluded.root_message_id,
          root_is_null = excluded.root_is_null`
     ).run(
@@ -383,6 +392,9 @@ export const saveSession = (db: DatabaseSync, session: StoredSession): void => {
       Math.trunc(session.updatedAt),
       session.personaId ?? resolveDefaultPersonaId(db),
       session.modelId ?? null,
+      typeof session.reasoningLevel === 'string' && session.reasoningLevel !== ''
+        ? session.reasoningLevel
+        : null,
       typeof session.rootMessageId === 'string' ? session.rootMessageId : null,
       rootIsNull ? 1 : 0
     )

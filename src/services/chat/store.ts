@@ -12,7 +12,14 @@ import {
   useUploads,
 } from '../attachments.js'
 import { useSettings } from '../settings.js'
-import { defaultPersonaId, endpointById, personaById, resolveModel, useConfig } from '../server/config.js'
+import {
+  defaultPersonaId,
+  endpointById,
+  personaById,
+  resolveModel,
+  resolveReasoningLevelFor,
+  useConfig,
+} from '../server/config.js'
 import type { ModelConfig } from '../server/config.js'
 import { sendJson } from '../server/http.js'
 import { appendBranch, getVisibleMessages, normalizeSession, selectVersion } from './branches.js'
@@ -341,14 +348,20 @@ export const bindChatPersistence = () => {
  * model 记录的是本条回复实际使用的模型名，取自会话选择的模型配置；
  * 它同时是历史快照，重新生成与续写都按它回放。
  */
-const createReply = (model: ChatModel): AssistantMessage => {
+const createReply = (model: ChatModel, session?: Session): AssistantMessage => {
   const { thinking, search } = useSettings.getState()
+  const modelConfig = resolveModel(session?.modelId)
+  const reasoningLevel =
+    modelConfig && !isBuiltinModel(modelConfig)
+      ? resolveReasoningLevelFor(modelConfig, session?.reasoningLevel)
+      : undefined
   return {
     id: createId(),
     role: 'assistant',
     createdAt: Date.now(),
     model,
     thinking,
+    ...(reasoningLevel ? { reasoningLevel } : {}),
     search,
     prefix: true,
     status: 'pending',
@@ -543,7 +556,7 @@ export const replaceHistory = async (write: () => Promise<void>): Promise<number
 
 export const newChat = () => {
   if (!get().importingHistory) {
-    usePendingSelection.setState({ personaId: null, modelId: null })
+    usePendingSelection.setState({ personaId: null, modelId: null, reasoningLevel: null })
     set({ activeId: null })
     trimSessionCache()
   }
@@ -602,6 +615,15 @@ export const setSessionModel = (id: string, modelId: string | null): void => {
     return
   }
   updateSession(id, (session) => ({ ...session, modelId }))
+  persist(id)
+}
+
+/** 切换自定义端点的会话推理档位 */
+export const setSessionReasoningLevel = (id: string, reasoningLevel: string | null): void => {
+  if (get().importingHistory || !getSession(id)) {
+    return
+  }
+  updateSession(id, (session) => ({ ...session, reasoningLevel }))
   persist(id)
 }
 
@@ -712,9 +734,10 @@ export const sendMessage = (targetSessionId: string | null) => {
       rootMessageId: null,
       personaId: pendingPersonaId ?? defaultPersonaId(),
       modelId: pending.modelId,
+      ...(pending.reasoningLevel ? { reasoningLevel: pending.reasoningLevel } : {}),
     }
     // 选择已经落到会话上，清掉待创建状态，避免影响下一个新对话
-    usePendingSelection.setState({ personaId: null, modelId: null })
+    usePendingSelection.setState({ personaId: null, modelId: null, reasoningLevel: null })
     sessionId = session.id
     touchSession(session.id)
     set((state) => ({
@@ -747,11 +770,12 @@ export const sendMessage = (targetSessionId: string | null) => {
     createdAt: now,
   }
   // 会话模型被停用或删除时拒绝发送：必须由用户重新选择，不能悄悄换模型
-  const modelName = modelNameOf(getSession(sessionId))
+  const currentSession = getSession(sessionId)
+  const modelName = modelNameOf(currentSession)
   if (modelName === null) {
     return false
   }
-  const reply = createReply(modelName)
+  const reply = createReply(modelName, currentSession)
   updateSession(sessionId, (session) => ({
     ...appendBranch(session, history.at(-1)?.id ?? null, [question, reply]),
     updatedAt: now,
@@ -785,11 +809,12 @@ export const regenerateReply = (sessionId: string, messageId?: string) => {
     return
   }
   const history = path.slice(0, index - 1)
-  const modelName = modelNameOf(getSession(sessionId))
+  const currentSession = getSession(sessionId)
+  const modelName = modelNameOf(currentSession)
   if (modelName === null) {
     return
   }
-  const reply = createReply(modelName)
+  const reply = createReply(modelName, currentSession)
   updateSession(sessionId, (s) => ({
     ...appendBranch(s, question.id, [reply]),
     updatedAt: Date.now(),
@@ -821,11 +846,12 @@ export const editMessage = (sessionId: string, messageId: string, content: strin
     files: previous.files,
     createdAt: Date.now(),
   }
-  const modelName = modelNameOf(getSession(sessionId))
+  const currentSession = getSession(sessionId)
+  const modelName = modelNameOf(currentSession)
   if (modelName === null) {
     return false
   }
-  const reply = createReply(modelName)
+  const reply = createReply(modelName, currentSession)
   updateSession(sessionId, (s) => ({
     ...appendBranch(s, path[index - 1]?.id ?? null, [question, reply]),
     updatedAt: Date.now(),
@@ -867,11 +893,18 @@ export const continueReply = (sessionId: string, messageId: string) => {
     return
   }
   const { thinking, search } = useSettings.getState()
+  const modelConfig = resolveModel(session.modelId)
+  const reasoningLevel =
+    previous.reasoningLevel ??
+    (modelConfig && !isBuiltinModel(modelConfig)
+      ? resolveReasoningLevelFor(modelConfig, session.reasoningLevel)
+      : undefined)
   const reply: AssistantMessage = {
     ...previous,
     // 未记录请求配置的回复，续写时使用默认模型和当前开关。
     model: previous.model ?? MODEL,
     thinking: previous.thinking ?? thinking,
+    ...(reasoningLevel ? { reasoningLevel } : {}),
     search: previous.search ?? search,
     status: 'pending',
     stopReason: undefined,
@@ -1263,12 +1296,21 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
           break
         }
         const modelName = modelConfig?.model ?? initial.model ?? MODEL
+        const builtinModel = isBuiltinModel(modelConfig)
+        const reasoningLevel =
+          !builtinModel && modelConfig
+            ? resolveReasoningLevelFor(
+                modelConfig,
+                reply.reasoningLevel ?? sessionForRequest?.reasoningLevel
+              )
+            : undefined
         const events = streamMessage(
           {
             model: modelName,
             system: resolveSystemPrompt(sessionForRequest),
             messages,
             thinking: { type: initial.thinking ? 'enabled' : 'disabled' },
+            ...(reasoningLevel ? { reasoningLevel } : {}),
             safety_check: SAFETY_CHECK,
             tools: serverTools(initial.search ?? false),
             // 搜索开关也告诉服务端：端点不支持原生搜索时由它借用搜索服务
@@ -1276,7 +1318,7 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
             ...(titleRequests.has(controller) ? { title: { enabled: true } } : {}),
             // 输出上限只对自定义端点有意义；内置端点与原版一致，不传 max_tokens。
             // 服务端最终以模型配置为准，这里传值只是让自定义端点有默认值可用。
-            ...(!isBuiltinModel(modelConfig) && modelConfig?.maxOutput
+            ...(!builtinModel && modelConfig?.maxOutput
               ? { max_tokens: modelConfig.maxOutput }
               : {}),
           },

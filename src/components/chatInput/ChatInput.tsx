@@ -1,6 +1,8 @@
 import clsx from 'clsx'
-import { memo, useCallback, useEffect, useLayoutEffect, useRef } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import {
+  IconCheckOutline16,
   IconGlobeLanguageOutline14,
   IconPaperclipOutline16,
   IconSendOutline16,
@@ -9,7 +11,13 @@ import {
 } from '../base/icons.js'
 import { setSearch, setThinking, useSettings } from '../../services/settings.js'
 import { useIsMobile } from '../../app/viewport.js'
-import { inlineFilesFor, sendMessage, stopReply, useChatStore } from '../../services/chat/store.js'
+import {
+  inlineFilesFor,
+  sendMessage,
+  setSessionReasoningLevel,
+  stopReply,
+  useChatStore,
+} from '../../services/chat/store.js'
 import {
   addDraftFiles,
   EMPTY_DRAFT,
@@ -18,10 +26,13 @@ import {
   removeDraftAttachment,
   retryDraftAttachment,
   setDraftText,
+  setPendingReasoningLevel,
   useDrafts,
 } from '../../services/chat/drafts.js'
 import { stopReadAloud } from '../../services/speech/readAloud.js'
+import { useAnchoredPosition, useDismiss } from '../base/anchored.js'
 import { IconButton } from '../base/IconButton.js'
+import selectStyles from '../base/Select.module.css'
 import { Tooltip } from '../base/Tooltip.js'
 import { ensureApiKey } from '../settings/settingsDialogState.js'
 import { DragMask, useFileDrop } from './DragMask.js'
@@ -32,9 +43,14 @@ import { useVoiceInput } from './useVoiceInput.js'
 import { VoiceButton } from './VoiceButton.js'
 import { Spectrum } from './Spectrum.js'
 import { ChatModelSelect, ChatPersonaSelect } from './ChatModelSelect.js'
-import { isModelUnavailable, resolveModelFrom } from '../../services/server/config.js'
+import {
+  declaredReasoningLevels,
+  isModelUnavailable,
+  resolveModelFrom,
+  resolveReasoningLevelFor,
+  useConfig,
+} from '../../services/server/config.js'
 import { usePendingSelection } from '../../services/chat/drafts.js'
-import { useConfig } from '../../services/server/config.js'
 import { useTranslate } from '../../i18n/index.js'
 import styles from './ChatInput.module.css'
 
@@ -77,14 +93,7 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
   const currentModel = useConfig((state) =>
     resolveModelFrom(state.models, sessionId === null ? pendingModelId : sessionModelId)
   )
-  /**
-   * 深度思考只对内置 DeepSeek 端点生效——它走的是项目原本的扩展协议。
-   *
-   * 自定义端点的推理由模型设置里的「推理等级」独立决定，那个开关的定义与
-   * 官方 thinking 协议并不等价，混用会让同一按钮在两套语义间摇摆。
-   * 因此使用自定义端点的模型时，深度思考按钮置灰。
-   */
-  const reasoningAvailable = useConfig((state) => {
+  const isBuiltinEndpoint = useConfig((state) => {
     const target = resolveModelFrom(state.models, sessionId === null ? pendingModelId : sessionModelId)
     if (!target) {
       return false
@@ -92,6 +101,20 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
     const endpoint = state.endpoints.find((item) => item.id === target.endpointId)
     return endpoint?.builtin === true
   })
+  const customReasoningLevels = useMemo(
+    () => (isBuiltinEndpoint ? [] : declaredReasoningLevels(currentModel)),
+    [isBuiltinEndpoint, currentModel]
+  )
+  const sessionReasoningLevel = useChatStore((state) =>
+    sessionId !== null ? state.sessionCache[sessionId]?.reasoningLevel : undefined
+  )
+  const pendingReasoningLevel = usePendingSelection((state) => state.reasoningLevel)
+  const selectedReasoningLevel = isBuiltinEndpoint
+    ? undefined
+    : resolveReasoningLevelFor(
+        currentModel,
+        sessionId === null ? pendingReasoningLevel : sessionReasoningLevel
+      )
   /**
    * 智能搜索是否可用。
    *
@@ -277,24 +300,45 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
       <div className={styles.functionRow}>
         {/* 深度思考 / 智能搜索 / 模型 / 人设，tooltip 在按钮上方 */}
         <div ref={togglesRef} className={styles.toggles}>
-          <Tooltip
-            content={
-              reasoningAvailable ? t('deactivatedThinkTooltip') : t('thinkingUnavailableTooltip')
-            }
-          >
-            <button
-              type="button"
-              className={clsx(styles.toggle, thinking && reasoningAvailable && styles.selected)}
-              aria-label={t('thinkingSwitch')}
-              aria-pressed={thinking && reasoningAvailable}
-              // 模型没开启推理等级时不可用：打开也不会有效果
-              disabled={!reasoningAvailable}
-              onClick={() => setThinking(!thinking)}
-            >
-              <IconThinkOutline14 />
-              <span className={styles.toggleLabel}>{t('thinkingSwitch')}</span>
-            </button>
-          </Tooltip>
+          {isBuiltinEndpoint ? (
+            <Tooltip content={t('deactivatedThinkTooltip')}>
+              <button
+                type="button"
+                className={clsx(styles.toggle, thinking && styles.selected)}
+                aria-label={t('thinkingSwitch')}
+                aria-pressed={thinking}
+                onClick={() => setThinking(!thinking)}
+              >
+                <IconThinkOutline14 />
+                <span className={styles.toggleLabel}>{t('thinkingSwitch')}</span>
+              </button>
+            </Tooltip>
+          ) : customReasoningLevels.length > 0 ? (
+            <CustomReasoningMenu
+              currentLevel={selectedReasoningLevel ?? 'off'}
+              levels={customReasoningLevels}
+              onSelect={(level) => {
+                if (sessionId === null) {
+                  setPendingReasoningLevel(level)
+                } else {
+                  setSessionReasoningLevel(sessionId, level)
+                }
+              }}
+            />
+          ) : (
+            <Tooltip content={t('thinkingUnavailableTooltip')}>
+              <button
+                type="button"
+                className={styles.toggle}
+                aria-label={t('thinkingSwitch')}
+                aria-pressed={false}
+                disabled
+              >
+                <IconThinkOutline14 />
+                <span className={styles.toggleLabel}>{t('thinkingSwitch')}</span>
+              </button>
+            </Tooltip>
+          )}
           <Tooltip
             content={
               searchAvailable ? t('deactivatedSearchTooltip') : t('searchUnavailableTooltip')
@@ -378,5 +422,75 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
       </div>
       {dragging ? <DragMask /> : null}
     </div>
+  )
+}
+
+const CustomReasoningMenu = ({
+  currentLevel,
+  levels,
+  onSelect,
+}: {
+  currentLevel: string
+  levels: string[]
+  onSelect: (level: string) => void
+}) => {
+  const t = useTranslate()
+  const [open, setOpen] = useState(false)
+  const { anchorRef, floatingRef, position } = useAnchoredPosition<
+    HTMLButtonElement,
+    HTMLDivElement
+  >(open, { side: 'top', align: 'start' })
+  useDismiss(open, [anchorRef, floatingRef], () => setOpen(false), { captureEscape: true })
+
+  const options = ['off', ...levels]
+  const labelFor = (level: string) => (level === 'off' ? t('reasoningOff') : level)
+
+  return (
+    <>
+      <Tooltip content={t('deactivatedThinkTooltip')}>
+        <button
+          ref={anchorRef}
+          type="button"
+          className={clsx(styles.toggle, currentLevel !== 'off' && styles.selected)}
+          aria-label={t('thinkingSwitch')}
+          aria-haspopup="listbox"
+          aria-expanded={open}
+          onClick={() => setOpen((value) => !value)}
+        >
+          <IconThinkOutline14 />
+          <span className={styles.toggleLabel}>
+            {`${t('thinkingSwitch')}: ${labelFor(currentLevel)}`}
+          </span>
+        </button>
+      </Tooltip>
+      {open
+        ? createPortal(
+            <div
+              ref={floatingRef}
+              className={selectStyles.menu}
+              style={position ?? undefined}
+              role="listbox"
+              aria-label={t('settingsReasoning')}
+            >
+              {options.map((level) => (
+                <div
+                  key={level}
+                  role="option"
+                  aria-selected={level === currentLevel}
+                  className={selectStyles.option}
+                  onClick={() => {
+                    setOpen(false)
+                    onSelect(level)
+                  }}
+                >
+                  <span>{labelFor(level)}</span>
+                  {level === currentLevel ? <IconCheckOutline16 /> : null}
+                </div>
+              ))}
+            </div>,
+            document.body
+          )
+        : null}
+    </>
   )
 }

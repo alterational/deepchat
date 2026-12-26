@@ -29,8 +29,9 @@ export const EMPTY_DRAFT: Draft = { text: '', attachments: [] }
 export const usePendingSelection = create<{
   personaId: string | null
   modelId: string | null
+  reasoningLevel: string | null
 }>(
-  () => ({ personaId: null, modelId: null })
+  () => ({ personaId: null, modelId: null, reasoningLevel: null })
 )
 
 export const setPendingPersona = (personaId: string | null) =>
@@ -38,6 +39,9 @@ export const setPendingPersona = (personaId: string | null) =>
 
 export const setPendingModel = (modelId: string | null) =>
   usePendingSelection.setState({ modelId })
+
+export const setPendingReasoningLevel = (reasoningLevel: string | null) =>
+  usePendingSelection.setState({ reasoningLevel })
 
 /** 草稿只保存在本次页面的内存中，独立于会话详情缓存；null 是新对话的草稿。 */
 export const useDrafts = create<{ drafts: Map<string | null, Draft> }>(() => ({

@@ -8,6 +8,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import { HttpError, readJson } from '../http.ts'
 import { toOpenAIBody, translateOpenAIStream } from './openai.ts'
 import { trimMessages } from '../context.ts'
+import { inferModelCapabilities, type InferredModelCapabilities } from '../modelCapabilities.ts'
 import { normalizeEfforts, pickLevel, type ReasoningEfforts } from '../reasoning.ts'
 import { isSearchConfigured, readSearchConfig, runFetch, runSearch, type SearchHit } from '../search.ts'
 import {
@@ -187,9 +188,6 @@ export const buildUpstreamBody = (
       payload.thinking = reasoningFields.thinking
     } else if (reasoningFields.reasoning_effort !== undefined) {
       payload.reasoning_effort = reasoningFields.reasoning_effort
-    } else {
-      // 模型没声明档位即不推理
-      payload.thinking = { type: 'disabled' }
     }
   }
   if (Array.isArray(body.tools) && body.tools.length > 0) {
@@ -1409,7 +1407,9 @@ export const chatRoutes = ({ db }: { db: DatabaseSync }) => {
     listModels: async (
       endpointId: string | null,
       draft?: { origin?: string; apiKey?: string; dialect?: string }
-    ): Promise<{ models: { id: string; name: string | null }[] }> => {
+    ): Promise<{
+      models: ({ id: string; name: string | null } & InferredModelCapabilities)[]
+    }> => {
       const saved = endpointId ? findEndpoint(endpointId) : undefined
       const origin = normalizeOrigin(draft?.origin ?? saved?.origin ?? '')
       // 安全加固 fork（F1 草稿变体）：草稿改了 origin 又没填 Key 时，不许借用已存 Key，
@@ -1451,15 +1451,25 @@ export const chatRoutes = ({ db }: { db: DatabaseSync }) => {
       const models = list
         .map((item) => {
           const id = typeof item.id === 'string' ? item.id : null
+          if (!id) {
+            return null
+          }
           const name =
             typeof item.display_name === 'string'
               ? item.display_name
               : typeof item.name === 'string'
                 ? item.name
                 : null
-          return id ? { id, name } : null
+          return {
+            id,
+            name,
+            ...inferModelCapabilities(id, dialect, item),
+          }
         })
-        .filter((item): item is { id: string; name: string | null } => item !== null)
+        .filter(
+          (item): item is { id: string; name: string | null } & InferredModelCapabilities =>
+            item !== null
+        )
       return { models }
     },
 

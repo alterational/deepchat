@@ -66,6 +66,9 @@ export const pickLevel = (
   }
   if (requested !== undefined) {
     const name = String(requested)
+    if (name === 'off') {
+      return { level: 'off', value: efforts.off ?? null }
+    }
     if (name in efforts) {
       return { level: name, value: efforts[name] }
     }
