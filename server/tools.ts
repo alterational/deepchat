@@ -26,12 +26,13 @@ export const TOOL_NAME = 'search_web'
 export const READ_TOOL_NAME = 'read_url'
 
 const DESCRIPTION =
-  '搜索互联网获取实时信息。仅当问题涉及近期事件、具体数据、天气、价格、' +
-  '人物近况等你无法确定的事实时才使用。寒暄、闲聊、常识问题、代码问题不要使用。'
+  'Search the web for real-time information. Use only for questions involving recent events, ' +
+  'specific data, weather, prices, current status of people, or other facts you are unsure of. ' +
+  'Do not use for greetings, small talk, general knowledge, or coding questions.'
 
 const READ_DESCRIPTION =
-  '读取指定网页的正文。通常在搜索结果里看到可能有用的链接后，用它打开细看。' +
-  '不要凭猜测调用，url 必须来自搜索结果或用户提供。'
+  'Read the content of a specific web page. Typically used after finding a potentially useful link ' +
+  'in search results to inspect it in detail. Do not guess URLs; the url must come from search results or the user.'
 
 /** Anthropic 方言的工具声明 */
 export const anthropicSearchTool = () => ({
@@ -39,7 +40,7 @@ export const anthropicSearchTool = () => ({
   description: DESCRIPTION,
   input_schema: {
     type: 'object',
-    properties: { query: { type: 'string', description: '搜索关键词，保持简短' } },
+    properties: { query: { type: 'string', description: 'Search keywords, keep short' } },
     required: ['query'],
   },
 })
@@ -50,7 +51,7 @@ export const anthropicReadTool = () => ({
   description: READ_DESCRIPTION,
   input_schema: {
     type: 'object',
-    properties: { url: { type: 'string', description: '要读取的网页地址' } },
+    properties: { url: { type: 'string', description: 'URL of the page to read' } },
     required: ['url'],
   },
 })
@@ -63,7 +64,7 @@ export const openAISearchTool = () => ({
     description: DESCRIPTION,
     parameters: {
       type: 'object',
-      properties: { query: { type: 'string', description: '搜索关键词，保持简短' } },
+      properties: { query: { type: 'string', description: 'Search keywords, keep short' } },
       required: ['query'],
     },
   },
@@ -77,7 +78,7 @@ export const openAIReadTool = () => ({
     description: READ_DESCRIPTION,
     parameters: {
       type: 'object',
-      properties: { url: { type: 'string', description: '要读取的网页地址' } },
+      properties: { url: { type: 'string', description: 'URL of the page to read' } },
       required: ['url'],
     },
   },
@@ -158,7 +159,7 @@ export const openAIToolMessage = (callId: string, text: string): AnyRecord => ({
  */
 export const formatHitsForTool = (hits: SearchHit[]): string => {
   if (hits.length === 0) {
-    return '搜索没有返回结果。'
+    return 'The search returned no results.'
   }
   return hits
     .map((hit, index) => {

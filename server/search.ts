@@ -321,11 +321,11 @@ const MAX_FETCH_CHARS = 20000
 /** 把搜索结果拼成注入用的文本块 */
 export const formatHits = (hits: SearchHit[]): string => {
   if (hits.length === 0) {
-    return '（联网搜索没有返回结果）'
+    return '(Web search returned no results)'
   }
   const lines = hits.map(
     (hit, index) =>
       `[${index + 1}] ${hit.title}\n${hit.url}${hit.snippet ? `\n${hit.snippet}` : ''}`
   )
-  return `以下是联网搜索结果，回答时可引用：\n\n${lines.join('\n\n')}`
+  return `Web search results — you may cite them:\n\n${lines.join('\n\n')}`
 }
