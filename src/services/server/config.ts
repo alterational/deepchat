@@ -36,6 +36,35 @@ export type ReasoningEfforts = Record<string, string | null>
 /** 档位升级顺序，与上游约定一致 */
 export const REASONING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
 
+/** 返回模型声明的非 off 推理档位（按标准顺序排列） */
+export const declaredReasoningLevels = (model: { reasoning?: ReasoningEfforts } | undefined): string[] => {
+  if (!model?.reasoning) {
+    return []
+  }
+  const order = new Map<string, number>(REASONING_LEVELS.map((level, index) => [level, index]))
+  return Object.keys(model.reasoning)
+    .filter((level) => level !== 'off')
+    .sort((a, b) => (order.get(a) ?? 999) - (order.get(b) ?? 999))
+}
+
+/** 解析当前会话对某自定义模型应使用的推理档位（off 或已声明的非 off 档位） */
+export const resolveReasoningLevelFor = (
+  model: { reasoning?: ReasoningEfforts } | undefined,
+  chosen: string | null | undefined
+): string | undefined => {
+  const declared = declaredReasoningLevels(model)
+  if (declared.length === 0) {
+    return undefined
+  }
+  if (chosen === 'off') {
+    return 'off'
+  }
+  if (chosen && declared.includes(chosen)) {
+    return chosen
+  }
+  return declared.at(-1)
+}
+
 export type ModelConfig = {
   id: string
   endpointId: string
@@ -229,12 +258,21 @@ export const deleteModel = async (id: string): Promise<void> => {
   await reloadConfig()
 }
 
+export type EndpointModelCandidate = {
+  id: string
+  name: string | null
+  inputTypes: string[]
+  maxContext: number
+  maxOutput: number
+  reasoning: ReasoningEfforts
+}
+
 /** 拉取端点可用模型；draft 允许用编辑器里的未保存值探测 */
 export const listEndpointModels = async (
   endpointId: string | null,
   draft?: { origin?: string; apiKey?: string; dialect?: string }
-): Promise<{ id: string; name: string | null }[]> => {
-  const result = await sendJson<{ models: { id: string; name: string | null }[] }>(
+): Promise<EndpointModelCandidate[]> => {
+  const result = await sendJson<{ models: EndpointModelCandidate[] }>(
     '/api/config/models/list',
     'POST',
     { endpointId, draft }

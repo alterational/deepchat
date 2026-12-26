@@ -34,6 +34,11 @@ import {
   REASONING_LEVELS,
   type ModelConfig,
 } from '../../services/server/config.js'
+import {
+  GLOBAL_FALLBACK_CAPABILITIES,
+  defaultReasoningEffortsForDialect,
+  inferModelCapabilities,
+} from '../../../server/modelCapabilities.js'
 import { Select } from '../base/Select.js'
 import { showToast } from '../base/toastState.js'
 import { IconChevronDownOutline14, IconLinkOutline16, IconTrashOutline16 } from '../base/icons.js'
@@ -78,11 +83,11 @@ const emptyModel = (endpointId: string): ModelConfig => ({
   endpointId,
   name: '',
   model: '',
-  inputTypes: ['text'],
-  maxContext: 64000,
-  maxOutput: 8192,
+  inputTypes: [...GLOBAL_FALLBACK_CAPABILITIES.inputTypes],
+  maxContext: GLOBAL_FALLBACK_CAPABILITIES.maxContext,
+  maxOutput: GLOBAL_FALLBACK_CAPABILITIES.maxOutput,
   // 空字典表示未开启推理等级
-  reasoning: {},
+  reasoning: { ...GLOBAL_FALLBACK_CAPABILITIES.reasoning },
   isDefault: false,
   nativeSearch: false,
   enabled: true,
@@ -508,7 +513,9 @@ const ProviderEditor = ({
 
                 {expanded && modelDraft ? (
                   <ModelFields
+                    key={modelDraft.id}
                     value={modelDraft}
+                    dialect={endpoint.dialect}
                     builtin={false}
                     busy={busy}
                     onChange={setModelDraft}
@@ -531,7 +538,10 @@ const ProviderEditor = ({
                 <span className={styles.modelIdStatic}>{t('settingsModelNew')}</span>
               </div>
               <ModelFields
+                key={modelDraft.id}
                 value={modelDraft}
+                dialect={endpoint.dialect}
+                isNew
                 builtin={false}
                 busy={busy}
                 onChange={setModelDraft}
@@ -565,6 +575,8 @@ const ProviderEditor = ({
 /** 模型完整字段：新建与展开编辑共用 */
 const ModelFields = ({
   value,
+  dialect,
+  isNew = false,
   builtin,
   busy,
   onChange,
@@ -572,6 +584,8 @@ const ModelFields = ({
   onSubmit,
 }: {
   value: ModelConfig
+  dialect: string
+  isNew?: boolean
   /** 内置端点下的模型不提供推理等级：项目原本没有这个概念 */
   builtin: boolean
   busy: boolean
@@ -580,6 +594,36 @@ const ModelFields = ({
   onSubmit: () => void
 }) => {
   const t = useTranslate()
+  const [edited, setEdited] = useState<Set<'inputTypes' | 'maxContext' | 'maxOutput' | 'reasoning'>>(
+    () => new Set()
+  )
+  const markEdited = (field: 'inputTypes' | 'maxContext' | 'maxOutput' | 'reasoning') => {
+    setEdited((current) => {
+      if (current.has(field)) {
+        return current
+      }
+      const next = new Set(current)
+      next.add(field)
+      return next
+    })
+  }
+
+  const updateModelName = (nextModel: string) => {
+    if (!isNew) {
+      onChange({ ...value, model: nextModel })
+      return
+    }
+    const inferred = inferModelCapabilities(nextModel, dialect)
+    onChange({
+      ...value,
+      model: nextModel,
+      inputTypes: edited.has('inputTypes') ? value.inputTypes : inferred.inputTypes,
+      maxContext: edited.has('maxContext') ? value.maxContext : inferred.maxContext,
+      maxOutput: edited.has('maxOutput') ? value.maxOutput : inferred.maxOutput,
+      reasoning: edited.has('reasoning') ? value.reasoning : inferred.reasoning,
+    })
+  }
+
   const toggleInput = (type: string) => {
     const has = value.inputTypes.includes(type)
     const next = has
@@ -589,6 +633,7 @@ const ModelFields = ({
     if (next.length === 0) {
       return
     }
+    markEdited('inputTypes')
     onChange({ ...value, inputTypes: next })
   }
 
@@ -600,7 +645,7 @@ const ModelFields = ({
           value={value.model}
           placeholder="deepseek-flash"
           spellCheck={false}
-          onChange={(e) => onChange({ ...value, model: e.target.value })}
+          onChange={(e) => updateModelName(e.target.value)}
         />
       </Field>
       <Field label={t('settingsModelName')}>
@@ -616,7 +661,10 @@ const ModelFields = ({
           className={styles.input}
           type="number"
           value={value.maxContext}
-          onChange={(e) => onChange({ ...value, maxContext: Number(e.target.value) })}
+          onChange={(e) => {
+            markEdited('maxContext')
+            onChange({ ...value, maxContext: Number(e.target.value) })
+          }}
         />
       </Field>
       <Field label={t('settingsMaxOutput')}>
@@ -624,7 +672,10 @@ const ModelFields = ({
           className={styles.input}
           type="number"
           value={value.maxOutput}
-          onChange={(e) => onChange({ ...value, maxOutput: Number(e.target.value) })}
+          onChange={(e) => {
+            markEdited('maxOutput')
+            onChange({ ...value, maxOutput: Number(e.target.value) })
+          }}
         />
       </Field>
 
@@ -644,7 +695,16 @@ const ModelFields = ({
         </div>
       </fieldset>
 
-      {builtin ? null : <ReasoningEditor value={value} onChange={onChange} />}
+      {builtin ? null : (
+        <ReasoningEditor
+          value={value}
+          dialect={dialect}
+          onChange={(next) => {
+            markEdited('reasoning')
+            onChange(next)
+          }}
+        />
+      )}
 
       {/* 原生联网搜索是模型能力：不同模型的工具支持并不相同 */}
       {builtin ? null : (
@@ -799,73 +859,107 @@ const Field = ({ label, children }: { label: string; children: React.ReactNode }
   </label>
 )
 
-/** 推理等级打开时使用的默认档位 */
-const DEFAULT_LEVEL = 'medium'
-
-/** 可选档位（不含 off：关掉开关就是关闭推理） */
-const THINKING_LEVELS = REASONING_LEVELS.filter((level) => level !== 'off')
-
 /**
- * 推理等级：开关 + 一个档位下拉。
- *
- * 与 DeepSeekRuntime 的 reasoningEfforts 语义一致，但简化为单档位：这里配的是
- * 「该模型允许的推理强度」，聊天窗口的「深度思考」只有在这里开启时才可用。
- * 关闭开关等价于声明该模型不推理，此时主页的深度思考按钮置灰。
- *
- * 存储仍是「档位 → API 参数值」字典，只保留一项且值等于档位名。
+ * 多档位推理声明：为每个标准档位（off / minimal / low / medium / high / xhigh / max）
+ * 提供复选框与可编辑的上游参数值；off 固定为 null。
  */
 const ReasoningEditor = ({
   value,
+  dialect,
   onChange,
 }: {
   value: ModelConfig
+  dialect: string
   onChange: (value: ModelConfig) => void
 }) => {
   const t = useTranslate()
-  const entries = Object.entries(value.reasoning ?? {})
-  const enabled = entries.length > 0
-  /** 当前生效的档位：字典里唯一的键 */
-  const current = entries[0]?.[0] ?? DEFAULT_LEVEL
+  const current = value.reasoning ?? {}
 
-  const setEnabled = (on: boolean) => {
-    onChange({ ...value, reasoning: on ? { [DEFAULT_LEVEL]: DEFAULT_LEVEL } : {} })
+  const defaultWire = (level: string): string | null => {
+    if (level === 'off') {
+      return null
+    }
+    return defaultReasoningEffortsForDialect(dialect, [level])[level] ?? level
   }
-  const setLevel = (level: string) => {
-    onChange({ ...value, reasoning: { [level]: level } })
+
+  const normalizeOrder = (next: Record<string, string | null>): Record<string, string | null> => {
+    const ordered: Record<string, string | null> = {}
+    for (const level of REASONING_LEVELS) {
+      if (level in next) {
+        ordered[level] = next[level]
+      }
+    }
+    for (const [k, v] of Object.entries(next)) {
+      if (!(k in ordered)) {
+        ordered[k] = v
+      }
+    }
+    return ordered
   }
+
+  const toggleLevel = (level: string) => {
+    const next =
+      level in current
+        ? Object.fromEntries(Object.entries(current).filter(([k]) => k !== level))
+        : { ...current, [level]: defaultWire(level) }
+    onChange({ ...value, reasoning: normalizeOrder(next) })
+  }
+
+  const updateWire = (level: string, wire: string) => {
+    if (level === 'off') {
+      return
+    }
+    onChange({
+      ...value,
+      reasoning: normalizeOrder({ ...current, [level]: wire }),
+    })
+  }
+
+  const hasAny = Object.keys(current).some((level) => level !== 'off')
 
   return (
     <div className={styles.reasoning}>
-      <div className={styles.reasoningHead}>
-        <span className={styles.fieldLabel}>{t('settingsReasoning')}</span>
-        <button
-          type="button"
-          role="switch"
-          aria-checked={enabled}
-          aria-label={t('settingsReasoning')}
-          className={clsx(styles.switch, enabled && styles.switchOn)}
-          onClick={() => setEnabled(!enabled)}
-        >
-          <span className={styles.switchKnob} />
-        </button>
+      <span className={styles.fieldLabel}>{t('settingsReasoning')}</span>
+      <div className={styles.reasoningLevels}>
+        {REASONING_LEVELS.map((level) => {
+          const checked = level in current
+          const wirePlaceholder = defaultWire(level) ?? ''
+          return (
+            <div key={level} className={styles.reasoningLevelRow}>
+              <label className={styles.checkboxItem}>
+                <input
+                  type="checkbox"
+                  checked={checked}
+                  onChange={() => toggleLevel(level)}
+                />
+                <span className={styles.reasoningLevelName}>{level}</span>
+              </label>
+              {level === 'off' ? (
+                <input
+                  className={styles.reasoningValueInput}
+                  value={checked ? t('settingsReasoningOffValue') : ''}
+                  placeholder={t('settingsReasoningOffValue')}
+                  disabled
+                  aria-label={`${level} wire value`}
+                />
+              ) : (
+                <input
+                  className={styles.reasoningValueInput}
+                  value={checked ? (current[level] ?? '') : ''}
+                  placeholder={wirePlaceholder}
+                  disabled={!checked}
+                  spellCheck={false}
+                  aria-label={`${level} wire value`}
+                  onChange={(e) => updateWire(level, e.target.value)}
+                />
+              )}
+            </div>
+          )
+        })}
       </div>
-
-      {enabled ? (
-        <>
-          {/* 用项目的 Select 而不是原生 select：原生下拉菜单由浏览器绘制，
-              深色主题下会出现白底浅字的不可读状态 */}
-          <Select
-            ariaLabel={t('settingsReasoningLevel')}
-            className={styles.levelSelect}
-            value={current}
-            options={THINKING_LEVELS.map((level) => ({ value: level, label: level }))}
-            onChange={setLevel}
-          />
-          <p className={styles.reasoningHint}>{t('settingsReasoningHint')}</p>
-        </>
-      ) : (
-        <p className={styles.reasoningHint}>{t('settingsReasoningOffHint')}</p>
-      )}
+      <p className={styles.reasoningHint}>
+        {hasAny ? t('settingsReasoningMultiHint') : t('settingsReasoningOffHint')}
+      </p>
     </div>
   )
 }
@@ -895,7 +989,16 @@ const ModelFetcher = ({
   const t = useTranslate()
   const [open, setOpen] = useState(false)
   const [loading, setLoading] = useState(false)
-  const [candidates, setCandidates] = useState<{ id: string; name: string | null }[]>([])
+  const [candidates, setCandidates] = useState<
+    {
+      id: string
+      name: string | null
+      inputTypes: string[]
+      maxContext: number
+      maxOutput: number
+      reasoning: Record<string, string | null>
+    }[]
+  >([])
   const [picked, setPicked] = useState<Set<string>>(new Set())
   /** 候选过滤词：同时匹配模型 id 与显示名 */
   const [query, setQuery] = useState('')
@@ -987,10 +1090,10 @@ const ModelFetcher = ({
           endpointId: endpoint.id,
           name: item.name ?? item.id,
           model: item.id,
-          inputTypes: ['text'],
-          maxContext: 64000,
-          maxOutput: 8192,
-          reasoning: {},
+          inputTypes: item.inputTypes,
+          maxContext: item.maxContext,
+          maxOutput: item.maxOutput,
+          reasoning: item.reasoning,
           isDefault: false,
           nativeSearch: false,
           enabled: true,

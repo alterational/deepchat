@@ -608,6 +608,31 @@
   gap: 6px;
 }
 
+.reasoningLevels {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 12px;
+}
+
+@media not all and (min-width: 768px) {
+  .reasoningLevels {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.reasoningLevelRow {
+  display: grid;
+  grid-template-columns: 92px minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+}
+
+.reasoningLevelName {
+  font-family: var(--ds-font-family-code);
+  font-size: 13px;
+  line-height: 20px;
+}
+
 /* 档位下拉：原生 select + 背景箭头，避免额外组件依赖 */
 /* 推理等级下拉：Select 自带触发器样式，这里只覆盖尺寸与外观，
    使其与同排的胶囊输入一致。箭头由 Select 渲染，不再用背景图。 */
