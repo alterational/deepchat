@@ -30,6 +30,7 @@ import {
   type ToolCall,
 } from '../tools.ts'
 import { buildUrl } from '../url.ts'
+import { assertSafeOutboundUrl, normalizeOrigin } from '../urlGuard.ts'
 
 export type EndpointRow = {
   id: string
@@ -1059,6 +1060,7 @@ export const chatRoutes = ({ db }: { db: DatabaseSync }) => {
           method: 'POST',
           headers,
           body: JSON.stringify(payload),
+          redirect: 'error',
           signal: req.signal,
         }).catch((error: unknown) => {
           throw new HttpError(502, `upstream request failed: ${String(error)}`)
@@ -1126,6 +1128,7 @@ export const chatRoutes = ({ db }: { db: DatabaseSync }) => {
           'anthropic-beta': 'files-api-2025-04-14',
         },
         body: form,
+        redirect: 'error',
       }).catch((error: unknown) => {
         throw new HttpError(502, `upload failed: ${String(error)}`)
       })
@@ -1160,6 +1163,7 @@ export const chatRoutes = ({ db }: { db: DatabaseSync }) => {
       const target = buildUrl(endpoint.origin, endpoint.dialect, 'models')
       const response = await fetch(target, {
         headers: { authorization: `Bearer ${endpoint.api_key}` },
+        redirect: 'error',
       }).catch((error: unknown) => {
         throw new HttpError(502, `request failed: ${String(error)}`)
       })
@@ -1210,6 +1214,7 @@ export const chatRoutes = ({ db }: { db: DatabaseSync }) => {
             messages: [{ role: 'user', content: 'hi' }],
             stream: false,
           }),
+          redirect: 'error',
         }
       ).catch((error: unknown) => {
         throw new HttpError(502, `request failed: ${String(error)}`)
@@ -1254,6 +1259,7 @@ export const chatRoutes = ({ db }: { db: DatabaseSync }) => {
           messages: [{ role: 'user', content: 'hi' }],
           ...(isOpenAI ? { stream: false } : { stream: true }),
         }),
+        redirect: 'error',
         signal: AbortSignal.timeout(15_000),
       }).catch((error: unknown) => {
         throw new HttpError(502, `request failed: ${String(error)}`)
@@ -1332,6 +1338,7 @@ export const chatRoutes = ({ db }: { db: DatabaseSync }) => {
             ? { stream: false, reasoning_effort: undefined }
             : { stream: false, thinking: { type: 'disabled' } }),
         }),
+        redirect: 'error',
         signal: AbortSignal.timeout(20_000),
       }).catch(() => null)
 
@@ -1378,18 +1385,30 @@ export const chatRoutes = ({ db }: { db: DatabaseSync }) => {
       draft?: { origin?: string; apiKey?: string; dialect?: string }
     ): Promise<{ models: { id: string; name: string | null }[] }> => {
       const saved = endpointId ? findEndpoint(endpointId) : undefined
-      const origin = (draft?.origin ?? saved?.origin ?? '').replace(/\/+$/, '')
-      const apiKey = draft?.apiKey ?? saved?.api_key ?? ''
+      const origin = normalizeOrigin(draft?.origin ?? saved?.origin ?? '')
+      // 安全加固 fork（F1 草稿变体）：草稿改了 origin 又没填 Key 时，不许借用已存 Key，
+      // 否则一次请求就能把已存 Key 带到任意新地址。
+      const originChanged =
+        saved !== undefined &&
+        draft?.origin !== undefined &&
+        normalizeOrigin(draft.origin) !== normalizeOrigin(saved.origin)
+      const apiKey =
+        typeof draft?.apiKey === 'string' ? draft.apiKey : originChanged ? '' : (saved?.api_key ?? '')
       const dialect = draft?.dialect ?? saved?.dialect ?? 'deepseek'
       if (!origin) {
         throw new HttpError(400, 'endpoint URL is required')
       }
+      if (originChanged && typeof draft?.apiKey !== 'string') {
+        throw new HttpError(400, 'API key is required when the endpoint origin changes')
+      }
       if (!apiKey) {
         throw new HttpError(400, 'API key is empty')
       }
+      await assertSafeOutboundUrl(origin, 'origin')
       const target = buildUrl(origin, dialect, 'models')
       const response = await fetch(target, {
         headers: { authorization: `Bearer ${apiKey}` },
+        redirect: 'error',
       }).catch((error: unknown) => {
         throw new HttpError(502, `request failed: ${String(error)}`)
       })
@@ -1427,6 +1446,7 @@ export const chatRoutes = ({ db }: { db: DatabaseSync }) => {
         method: 'POST',
         headers: { authorization: `Bearer ${endpoint.api_key}` },
         body: form,
+        redirect: 'error',
       }).catch((error: unknown) => {
         throw new HttpError(502, `asr failed: ${String(error)}`)
       })
@@ -1452,6 +1472,7 @@ export const chatRoutes = ({ db }: { db: DatabaseSync }) => {
           'content-type': 'application/json',
         },
         body,
+        redirect: 'error',
         signal: req.signal,
       }).catch((error: unknown) => {
         throw new HttpError(502, `tts failed: ${String(error)}`)

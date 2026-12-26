@@ -84,6 +84,17 @@ export const sendResponse = async (res: ServerResponse, response: Response): Pro
       res.setHeader(key, value)
     }
   }
+  // 安全加固 fork：应用本身不发安全头，前置代理之外也要有一层默认头。
+  // 路由自带同名头时不覆盖。
+  if (!res.hasHeader('x-content-type-options')) {
+    res.setHeader('x-content-type-options', 'nosniff')
+  }
+  if (!res.hasHeader('referrer-policy')) {
+    res.setHeader('referrer-policy', 'no-referrer')
+  }
+  if (!res.hasHeader('x-frame-options')) {
+    res.setHeader('x-frame-options', 'DENY')
+  }
   if (!response.body) {
     res.end()
     return
@@ -110,21 +121,59 @@ export class HttpError extends Error {
 export const json = (value: unknown, status = 200, headers?: HeadersInit): Response =>
   new Response(JSON.stringify(value), {
     status,
-    headers: { 'content-type': 'application/json; charset=utf-8', ...headers },
+    // /api/* 一律 no-store，避免配置/会话响应被浏览器或中间缓存留存
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+      ...headers,
+    },
   })
 
 export const noContent = (headers?: HeadersInit): Response => new Response(null, { status: 204, headers })
 
-/** 读取并校验 JSON 请求体；超过上限时抛 413 */
-export const readJson = async <T>(req: Request): Promise<T> => {
+/**
+ * 流式读取请求体并强制上限：边读边计数，超限立即中止，
+ * 不再像旧 readJson 那样先把整个 body 读进内存再检查长度。
+ */
+export const readBytesLimited = async (req: Request, maxBytes: number): Promise<Uint8Array> => {
   const declared = Number(req.headers.get('content-length') ?? '0')
-  if (declared > MAX_BODY_BYTES) {
+  if (declared > maxBytes) {
     throw new HttpError(413, 'request body too large')
   }
-  const text = await req.text()
-  if (text.length > MAX_BODY_BYTES) {
-    throw new HttpError(413, 'request body too large')
+  if (!req.body) {
+    return new Uint8Array()
   }
+  const reader = req.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) {
+      break
+    }
+    total += value.byteLength
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {})
+      throw new HttpError(413, 'request body too large')
+    }
+    chunks.push(value)
+  }
+  const out = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    out.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return out
+}
+
+/** 读取并校验 JSON 请求体；超过上限时抛 413 */
+export const readJson = async <T>(
+  req: Request,
+  maxBytes: number = MAX_BODY_BYTES
+): Promise<T> => {
+  const bytes = await readBytesLimited(req, maxBytes)
+  const text = new TextDecoder().decode(bytes)
   try {
     return JSON.parse(text) as T
   } catch {

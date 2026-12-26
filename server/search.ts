@@ -14,6 +14,7 @@
  */
 import type { DatabaseSync } from 'node:sqlite'
 import { HttpError } from './http.ts'
+import { assertSafeOutboundUrl } from './urlGuard.ts'
 
 export type SearchHit = {
   title: string
@@ -154,6 +155,8 @@ export const runSearch = async (
   if (!isSearchConfigured(config)) {
     throw new HttpError(400, 'search service is not configured')
   }
+  // 安全加固 fork：已存配置同样在请求前复检（F5），挡住旧库里遗留的不安全地址
+  await assertSafeOutboundUrl(config.url, 'search url')
 
   const isPreset = config.preset === 'deepseek'
   /**
@@ -187,6 +190,7 @@ export const runSearch = async (
     method: 'POST',
     headers,
     body: JSON.stringify(body),
+    redirect: 'error',
     signal,
   }).catch((error: unknown) => {
     throw new HttpError(502, `search request failed: ${String(error)}`)
@@ -263,6 +267,7 @@ export const runFetch = async (
   if (!/^https?:\/\//i.test(url)) {
     throw new HttpError(400, 'url must start with http:// or https://')
   }
+  await assertSafeOutboundUrl(config.fetchUrl, 'fetch url')
 
   const headers: Record<string, string> = {
     'content-type': 'application/json',
@@ -286,6 +291,7 @@ export const runFetch = async (
     method: 'POST',
     headers,
     body: JSON.stringify({ url }),
+    redirect: 'error',
     signal,
   }).catch((error: unknown) => {
     throw new HttpError(502, `fetch request failed: ${String(error)}`)

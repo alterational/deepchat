@@ -9,7 +9,7 @@ import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { Readable } from 'node:stream'
 import type { DatabaseSync } from 'node:sqlite'
-import { HttpError, assertCleanText, noContent, readJson } from '../http.ts'
+import { HttpError, assertCleanText, noContent, readBytesLimited, readJson } from '../http.ts'
 import {
   clearSessions,
   deleteSession,
@@ -25,6 +25,9 @@ import {
 } from '../db.ts'
 
 type Deps = { db: DatabaseSync; filesDir: string }
+
+/** 安全加固 fork：上传在服务端硬顶 64MB（与前端限制对齐），边读边计数不再整包进内存 */
+const MAX_FILE_BYTES = 64 * 1024 * 1024
 
 const assertSession = (value: unknown): StoredSession => {
   if (typeof value !== 'object' || value === null) {
@@ -149,7 +152,7 @@ export const sessionRoutes = ({ db, filesDir }: Deps) => {
     if (!/^[A-Za-z0-9_-]{1,128}$/.test(id)) {
       throw new HttpError(400, 'invalid file id')
     }
-    const bytes = new Uint8Array(await req.arrayBuffer())
+    const bytes = await readBytesLimited(req, MAX_FILE_BYTES)
     await mkdir(filesDir, { recursive: true })
     await writeFile(filePath(filesDir, id), bytes)
     const mime = req.headers.get('content-type') ?? 'application/octet-stream'
@@ -177,7 +180,13 @@ export const sessionRoutes = ({ db, filesDir }: Deps) => {
       headers: {
         'content-type': row.mime || 'application/octet-stream',
         'content-length': String(row.size),
-        'cache-control': 'private, max-age=3600',
+        // 安全加固 fork：上传的 MIME 由客户端决定，可为 text/html。
+        // 顶层导航打开这类文件时以 CSP sandbox 隔离（不透明源、禁脚本），
+        // 并强制下载；前端 fetch 取字节显示图片/媒体不受这两个头影响。
+        'content-security-policy': 'sandbox',
+        'x-content-type-options': 'nosniff',
+        'content-disposition': 'attachment; filename="file"',
+        'cache-control': 'no-store',
       },
     })
   },

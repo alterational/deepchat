@@ -20,6 +20,11 @@ ENV NODE_ENV=production \
 COPY --from=build /app/dist ./dist
 COPY --from=build /app/server ./server
 
+# 安全加固 fork：运行时以 node 用户运行（uid 1000），不再以 root 跑应用进程。
+# /data 实际是宿主 bind mount 时，宿主目录需 chown 1000:1000（安装脚本已做）。
+RUN mkdir -p /data && chown node:node /data
+USER node
+
 # 数据卷：SQLite 数据库、附件原件与签名密钥都在这里
 VOLUME ["/data"]
 EXPOSE 3000
