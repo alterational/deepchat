@@ -629,10 +629,10 @@ const runSearchToolLoop = async ({
                 push(fetchBlocksAsSSE(toolUseId, readUrl, page, syntheticIndex))
                 resultTexts.push({
                   id: entry.toolUseId ?? toolUseId,
-                  text: `网页 ${readUrl}\n标题：${page.title}\n\n${page.content}`,
+                  text: `Page ${readUrl}\nTitle: ${page.title}\n\n${page.content}`,
                 })
               } else {
-                resultTexts.push({ id: entry.toolUseId ?? toolUseId, text: `读取 ${readUrl} 失败。` })
+                resultTexts.push({ id: entry.toolUseId ?? toolUseId, text: `Failed to read ${readUrl}.` })
               }
             } else if (search && entry.call.name === TOOL_NAME) {
               const query = searchQuery ?? ''
@@ -646,7 +646,7 @@ const runSearchToolLoop = async ({
               // 未配置对应服务：如实告诉模型，避免它以为拿到了数据
               resultTexts.push({
                 id: entry.toolUseId ?? toolUseId,
-                text: `工具 ${entry.call.name} 不可用。`,
+                text: `Tool ${entry.call.name} is not available.`,
               })
             }
           }
@@ -661,8 +661,7 @@ const runSearchToolLoop = async ({
            */
           const wrapUp =
             round + 1 >= MAX_ROUNDS
-              ? '\n\n---\n\n资料已经足够。请直接基于以上结果写出面向用户的最终答复：' +
-                '给出结论、关键数据与来源，不要再调用任何工具。'
+              ? '\n\n---\n\nYou have enough material. Write the final answer with conclusions, key data and sources. Do not call any tools.'
               : ''
 
           if (isOpenAI) {

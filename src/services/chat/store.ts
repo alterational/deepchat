@@ -52,7 +52,7 @@ const MODEL: ChatModel = 'deepseek-flash'
  * 内置默认人设的 system prompt，与「设置 → 人设」里的默认项一致。
  * 会话未指定人设、或人设被删除时回落到这里。
  */
-const SYSTEM_PROMPT = '该助手为DeepSeek，由深度求索公司创造。'
+const SYSTEM_PROMPT = 'You are a helpful AI assistant.'
 
 /** 解析会话使用的人设 prompt；找不到时回落到当前默认人设或兜底文案 */
 const resolveSystemPrompt = (session: Session | undefined): string => {

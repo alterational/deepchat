@@ -66,7 +66,7 @@ const toInlineBlock = async (
   if (!file.isImage && TEXTUAL_MIME.test(mediaType)) {
     const text = await blob.text().catch(() => null)
     if (text !== null && text.length <= MAX_INLINE_TEXT_CHARS) {
-      return `【附件 ${file.name}】\n${text}`
+      return `[Attachment: ${file.name}]\n${text}`
     }
   }
   return {

@@ -321,7 +321,7 @@ router.post('/api/config/search/test', async ({ req }) => {
   probe.enabled = true
   const query = typeof body.query === 'string' && body.query.trim() !== ''
     ? body.query.trim()
-    : '今天北京天气'
+    : 'weather today'
   const started = Date.now()
   const hits = await runSearch(probe, query)
   return json({ ok: true, latencyMs: Date.now() - started, hits })

@@ -97,8 +97,10 @@ create table if not exists settings (
 );
 `
 
-/** 内置人设：保持原项目的行为不变 */
-const DEFAULT_PERSONA_PROMPT = '该助手为DeepSeek，由深度求索公司创造。'
+/** 内置人设：默认通用英文系统提示词 */
+const DEFAULT_PERSONA_PROMPT = 'You are a helpful AI assistant.'
+const LEGACY_DEFAULT_PERSONA_PROMPT = '\u8be5\u52a9\u624b\u4e3aDeepSeek\uff0c\u7531\u6df1\u5ea6\u6c42\u7d22\u516c\u53f8\u521b\u9020\u3002'
+const DEFAULT_PERSONA_PROMPT_MIGRATED_KEY = 'migrated_default_persona_prompt_en'
 
 export type SessionRow = {
   id: string
@@ -209,6 +211,22 @@ const migrate = (db: DatabaseSync): void => {
     update models set native_search = 1
     where endpoint_id in (select id from endpoints where builtin = 1)
   `)
+
+  // 一次性迁移：旧库里的 __default__ 人设若仍保留原中文提示词，则替换为英文默认提示词。
+  const migratedPrompt = db
+    .prepare(`select value from settings where key = ?`)
+    .get(DEFAULT_PERSONA_PROMPT_MIGRATED_KEY) as { value: string } | undefined
+  if (migratedPrompt?.value !== '1') {
+    db.prepare(`update personas set prompt = ? where id = ? and prompt = ?`).run(
+      DEFAULT_PERSONA_PROMPT,
+      DEFAULT_PERSONA_ID,
+      LEGACY_DEFAULT_PERSONA_PROMPT
+    )
+    db.prepare(
+      `insert into settings (key, value) values (?, '1')
+       on conflict(key) do update set value = excluded.value`
+    ).run(DEFAULT_PERSONA_PROMPT_MIGRATED_KEY)
+  }
 }
 
 export type SeedConfig = {
