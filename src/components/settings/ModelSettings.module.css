@@ -399,12 +399,20 @@
 }
 
 /* 网格列序与 DSH 一致：模型 id / 展开 / 删除 / 显示名 */
-/* 列序：模型 id / 展开 / 显示名 / 测试 / 删除 / 启用开关 */
+/* 列序：模型 id / 展开 / 显示名 / 设为默认 / 测试 / 删除 / 启用开关 */
 .modelRow {
   display: grid;
-  grid-template-columns: minmax(0, 1.2fr) auto minmax(0, 1fr) auto auto auto;
+  grid-template-columns: minmax(0, 1.2fr) auto minmax(0, 1fr) auto auto auto auto;
   align-items: center;
   gap: 6px;
+}
+
+.modelRow .secondaryButton {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  line-height: 18px;
 }
 
 .modelIdInput,

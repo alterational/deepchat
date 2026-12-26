@@ -6,7 +6,12 @@
  * 这样用户可以在输入前就选好模型与人设。
  */
 import { useMemo } from 'react'
-import { useConfig, DEFAULT_PERSONA_ID, isModelUnavailable, resolveModel } from '../../services/server/config.js'
+import {
+  useConfig,
+  isModelUnavailable,
+  resolveDefaultPersonaIdFrom,
+  resolveModel,
+} from '../../services/server/config.js'
 import {
   setPendingModel,
   setPendingPersona,
@@ -86,6 +91,7 @@ export const ChatModelSelect = ({ sessionId }: { sessionId: string | null }) => 
 export const ChatPersonaSelect = ({ sessionId }: { sessionId: string | null }) => {
   const t = useTranslate()
   const personas = useConfig((state) => state.personas)
+  const settings = useConfig((state) => state.settings)
   const pending = usePendingSelection((state) => state.personaId)
   const session = useChatStore((state) =>
     sessionId !== null ? state.sessionCache[sessionId] : undefined
@@ -95,10 +101,13 @@ export const ChatPersonaSelect = ({ sessionId }: { sessionId: string | null }) =
     () => personas.map((persona) => ({ value: persona.id, label: persona.name })),
     [personas]
   )
+  const defaultId = resolveDefaultPersonaIdFrom(personas, settings)
   const current =
     sessionId === null
-      ? (pending ?? DEFAULT_PERSONA_ID)
-      : (session?.personaId ?? DEFAULT_PERSONA_ID)
+      ? (pending && personas.some((item) => item.id === pending) ? pending : defaultId)
+      : (session?.personaId && personas.some((item) => item.id === session.personaId)
+          ? session.personaId
+          : defaultId)
   const locked = sessionId !== null && (session?.messages.length ?? 0) > 0
 
   if (personas.length === 0) {

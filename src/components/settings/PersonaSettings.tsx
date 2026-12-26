@@ -13,9 +13,10 @@ import { useState } from 'react'
 import { createId } from '../../utils/id.js'
 import { useTranslate } from '../../i18n/index.js'
 import {
-  DEFAULT_PERSONA_ID,
   deletePersona,
+  resolveDefaultPersonaIdFrom,
   savePersona,
+  setDefaultPersona,
   useConfig,
   type Persona,
 } from '../../services/server/config.js'
@@ -36,6 +37,8 @@ const draftFrom = (persona: Persona): Draft => ({
 export const PersonaSettings = () => {
   const t = useTranslate()
   const personas = useConfig((state) => state.personas)
+  const settings = useConfig((state) => state.settings)
+  const defaultId = resolveDefaultPersonaIdFrom(personas, settings)
   const [draft, setDraft] = useState<Draft | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -69,37 +72,61 @@ export const PersonaSettings = () => {
       {error ? <div className={styles.error}>{error}</div> : null}
 
       <div className={styles.groupTitle}>{t('settingsPersonas')}</div>
-      {personas.map((persona) => (
-        <div key={persona.id} className={styles.cell}>
-          <div className={styles.row}>
-            <div className={clsx(styles.text, styles.textDense)}>
-              <div className={styles.label}>
-                {persona.name}
-                {persona.builtin === 1 ? ` · ${t('settingsBuiltin')}` : ''}
+      {personas.map((persona) => {
+        const isDefault = persona.id === defaultId
+        const deleteTitle = isDefault
+          ? t('settingsDefaultPersonaCannotDelete')
+          : personas.length <= 1
+            ? t('settingsLastPersonaCannotDelete')
+            : undefined
+        return (
+          <div key={persona.id} className={styles.cell}>
+            <div className={styles.row}>
+              <div className={clsx(styles.text, styles.textDense)}>
+                <div className={styles.labelRow}>
+                  <span className={styles.label}>
+                    {persona.name}
+                    {persona.builtin === 1 ? ` · ${t('settingsBuiltin')}` : ''}
+                  </span>
+                  {isDefault ? (
+                    <span className={styles.defaultBadge}>{t('settingsIsDefaultPersona')}</span>
+                  ) : null}
+                </div>
+                <div className={styles.description}>{persona.prompt}</div>
               </div>
-              <div className={styles.description}>{persona.prompt}</div>
-            </div>
-            <div className={styles.cellActions}>
-              <Button
-                variant="outlined"
-                size="m"
-                disabled={busy || persona.builtin === 1}
-                onClick={() => setDraft(draftFrom(persona))}
-              >
-                {t('edit')}
-              </Button>
-              <Button
-                variant="dangerOutlined"
-                size="m"
-                disabled={busy || persona.builtin === 1 || persona.id === DEFAULT_PERSONA_ID}
-                onClick={() => void run(() => deletePersona(persona.id))}
-              >
-                {t('delete')}
-              </Button>
+              <div className={styles.cellActions}>
+                {!isDefault ? (
+                  <Button
+                    variant="outlined"
+                    size="m"
+                    disabled={busy}
+                    onClick={() => void run(() => setDefaultPersona(persona.id))}
+                  >
+                    {t('settingsSetDefaultPersona')}
+                  </Button>
+                ) : null}
+                <Button
+                  variant="outlined"
+                  size="m"
+                  disabled={busy}
+                  onClick={() => setDraft(draftFrom(persona))}
+                >
+                  {t('edit')}
+                </Button>
+                <Button
+                  variant="dangerOutlined"
+                  size="m"
+                  disabled={busy || isDefault || personas.length <= 1}
+                  title={deleteTitle}
+                  onClick={() => void run(() => deletePersona(persona.id))}
+                >
+                  {t('delete')}
+                </Button>
+              </div>
             </div>
           </div>
-        </div>
-      ))}
+        )
+      })}
 
       {draft ? (
         <div className={styles.formSection}>
