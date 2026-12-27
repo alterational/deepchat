@@ -16,7 +16,38 @@ export const toOpenAIMessages = (body: ChatRequestBody): unknown[] => {
     if (raw.role === 'latest_reminder') {
       continue
     }
+    if (raw.role === 'tool') {
+      messages.push({
+        role: 'tool',
+        tool_call_id: raw.tool_call_id,
+        content: typeof raw.content === 'string' ? raw.content : JSON.stringify(raw.content ?? ''),
+      })
+      continue
+    }
     if (raw.role !== 'user' && raw.role !== 'assistant') {
+      continue
+    }
+    if (raw.role === 'assistant' && Array.isArray(raw.tool_calls) && raw.tool_calls.length > 0) {
+      const text =
+        typeof raw.content === 'string'
+          ? raw.content
+          : Array.isArray(raw.content)
+            ? raw.content
+                .filter(
+                  (block): block is { type: string; text: string } =>
+                    typeof block === 'object' &&
+                    block !== null &&
+                    (block as { type?: unknown }).type === 'text' &&
+                    typeof (block as { text?: unknown }).text === 'string'
+                )
+                .map((block) => block.text)
+                .join('\n')
+            : ''
+      messages.push({
+        role: 'assistant',
+        content: text,
+        tool_calls: raw.tool_calls,
+      })
       continue
     }
     const content = raw.content
@@ -60,6 +91,12 @@ export const toOpenAIBody = (
   }
   if (upstream.reasoning_effort !== undefined) {
     result.reasoning_effort = upstream.reasoning_effort
+  }
+  if (Array.isArray(upstream.tools) && upstream.tools.length > 0) {
+    result.tools = upstream.tools
+  }
+  if (upstream.tool_choice !== undefined) {
+    result.tool_choice = upstream.tool_choice
   }
   return result
 }

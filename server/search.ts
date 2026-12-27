@@ -107,6 +107,10 @@ export const writeSearchConfig = (db: DatabaseSync, config: SearchConfig): void 
 export const isSearchConfigured = (config: SearchConfig): boolean =>
   config.enabled && config.url.trim() !== '' && config.apiKey.trim() !== ''
 
+/** 网页读取服务是否可用：开了且填了抓取地址与 Key */
+export const isFetchConfigured = (config: SearchConfig): boolean =>
+  config.enabled && config.fetchUrl.trim() !== '' && config.apiKey.trim() !== ''
+
 /** 按 a.b.c 取值；数组下标也支持，如 data.items.0.title */
 const pick = (value: unknown, path: string): unknown => {
   if (path.trim() === '') {
@@ -261,7 +265,7 @@ export const runFetch = async (
   url: string,
   signal?: AbortSignal
 ): Promise<{ title: string; content: string }> => {
-  if (config.fetchUrl.trim() === '' || config.apiKey.trim() === '') {
+  if (!isFetchConfigured(config)) {
     throw new HttpError(400, 'page fetching is not configured')
   }
   if (!/^https?:\/\//i.test(url)) {

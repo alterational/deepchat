@@ -10,7 +10,14 @@ import { toOpenAIBody, translateOpenAIStream } from './openai.ts'
 import { trimMessages } from '../context.ts'
 import { inferModelCapabilities, type InferredModelCapabilities } from '../modelCapabilities.ts'
 import { normalizeEfforts, pickLevel, type ReasoningEfforts } from '../reasoning.ts'
-import { isSearchConfigured, readSearchConfig, runFetch, runSearch, type SearchHit } from '../search.ts'
+import {
+  isFetchConfigured,
+  isSearchConfigured,
+  readSearchConfig,
+  runFetch,
+  runSearch,
+  type SearchHit,
+} from '../search.ts'
 import {
   MAX_ROUNDS,
   READ_TOOL_NAME,
@@ -487,124 +494,210 @@ const runSearchToolLoop = async ({
           const lastRound = round === MAX_ROUNDS
           // 最后一轮不再声明工具，强制模型直接作答
           const upstream = await callUpstream(messages, !lastRound)
-          const raw = isOpenAI
-            ? translateOpenAIStream(upstream.body as ReadableStream<Uint8Array>, model)
-            : (upstream.body as ReadableStream<Uint8Array>)
+          let calls: ReturnType<typeof parseToolRound>
 
-          const reader = raw.getReader()
-          const decoder = new TextDecoder()
-          /**
-           * 判断这一轮是工具调用还是最终回答。
-           *
-           * 依据是内容块的类型，而不是缓冲区大小或 stop_reason：
-           * - 出现 `text` 块 → 确定是最终回答，立刻转流式（首字延迟 = 思考时间，
-           *   这是推理模型本来就有的等待，不该额外放大）；
-           * - 出现 `tool_use` 块 → 工具轮，整轮丢弃（模型在酝酿参数，不该显示）；
-           * - 只有 `thinking` → 还判断不了，继续缓冲。
-           *
-           * 之前用 128KB 的静默窗口兜底，导致正常长度的回答永远攒不到阈值、
-           * 整段吐出，流式完全消失——这就是那个问题的根因。
-           */
-          let full = ''
-          /** 尚未推送的内容；确定是最终回答时先整段推出，之后逐块透传 */
-          let pending = ''
-          let streaming = false
-          let hasToolSignal = false
-          let decided = false
-
-          /** 把攒下的内容推出去，之后转为逐块透传 */
-          const startStreaming = () => {
-            if (streaming) {
-              return
-            }
-            streaming = true
-            if (pending !== '') {
-              push(shiftSSEIndexes(pending, round * ROUND_INDEX_STRIDE))
-              pending = ''
-            }
-          }
-
-          while (!decided) {
-            const { done, value } = await reader.read()
-            if (done) {
-              break
-            }
-            const chunk = decoder.decode(value, { stream: true })
-            full += chunk
-            pending += chunk
-
-            const verdict = inspectChunk(full, isOpenAI)
-            if (verdict === 'tool') {
-              hasToolSignal = true
-              decided = true
-              break
-            }
-            if (verdict === 'text') {
-              // 最终回答：立刻恢复流式
-              decided = true
-              startStreaming()
-              break
-            }
-            if (verdict === 'final') {
-              decided = true
-              break
-            }
-            // 已经开始流式就一直推
-            if (streaming && pending !== '') {
-              push(shiftSSEIndexes(pending, round * ROUND_INDEX_STRIDE))
-              pending = ''
-            }
-          }
-
-          // 最后一轮强制不再给工具：即便模型还想调，也按最终回答处理
-          if (!hasToolSignal || lastRound || !decided) {
+          if (isOpenAI) {
             const shift = round * ROUND_INDEX_STRIDE
-            // 还没开始流式：这一轮要么是纯思考结尾，要么判定失败，整轮过滤后推出
-            if (!streaming) {
-              let tail = pending
-              for (;;) {
-                const { done, value } = await reader.read()
-                if (done) {
-                  break
+            const [inspectStream, displaySource] = (
+              upstream.body as ReadableStream<Uint8Array>
+            ).tee()
+            const pumpTranslated = async () => {
+              const translated = translateOpenAIStream(displaySource, model)
+              const tReader = translated.getReader()
+              const tDecoder = new TextDecoder()
+              try {
+                for (;;) {
+                  const { done, value } = await tReader.read()
+                  if (done) {
+                    const tail = tDecoder.decode()
+                    if (tail !== '') {
+                      push(shiftSSEIndexes(tail, shift))
+                    }
+                    break
+                  }
+                  const text = tDecoder.decode(value, { stream: true })
+                  if (text !== '') {
+                    push(shiftSSEIndexes(text, shift))
+                  }
                 }
-                tail += decoder.decode(value, { stream: true })
+              } finally {
+                tReader.releaseLock()
               }
-              push(shiftSSEIndexes(stripToolBlocks(tail), shift))
-            } else {
-              // 已经在流式：剩余部分直接透传
-              for (;;) {
-                const { done, value } = await reader.read()
-                if (done) {
-                  break
-                }
-                push(shiftSSEIndexes(decoder.decode(value, { stream: true }), shift))
+            }
+
+            if (lastRound) {
+              void inspectStream.cancel().catch(() => {})
+              await pumpTranslated()
+              break
+            }
+
+            const reader = inspectStream.getReader()
+            const decoder = new TextDecoder()
+            let full = ''
+            let hasToolSignal = false
+            let decided = false
+
+            while (!decided) {
+              const { done, value } = await reader.read()
+              if (done) {
+                full += decoder.decode()
+                break
               }
+              full += decoder.decode(value, { stream: true })
+              const verdict = inspectChunk(full, true)
+              if (verdict === 'tool') {
+                hasToolSignal = true
+                decided = true
+                break
+              }
+              if (verdict === 'text' || verdict === 'final') {
+                decided = true
+                break
+              }
+            }
+
+            if (!hasToolSignal || !decided) {
+              void reader.cancel().catch(() => {})
+              reader.releaseLock()
+              await pumpTranslated()
+              break
+            }
+
+            let rest = ''
+            for (;;) {
+              const { done, value } = await reader.read()
+              if (done) {
+                rest += decoder.decode()
+                break
+              }
+              rest += decoder.decode(value, { stream: true })
             }
             reader.releaseLock()
-            break
-          }
 
-          // 工具轮：读完剩余内容（不推给前端，那是模型在酝酿参数）
-          let rest = ''
-          for (;;) {
-            const { done, value } = await reader.read()
-            if (done) {
+            calls = parseToolRound(full + rest, true)
+            if (calls.length === 0) {
+              await pumpTranslated()
               break
             }
-            rest += decoder.decode(value, { stream: true })
-          }
-          reader.releaseLock()
+            void displaySource.cancel().catch(() => {})
+          } else {
+            const raw = upstream.body as ReadableStream<Uint8Array>
 
-          const calls = parseToolRound(full + rest, isOpenAI)
-          if (calls.length === 0) {
+            const reader = raw.getReader()
+            const decoder = new TextDecoder()
             /**
-             * 检测到工具信号但解析不出参数：说明模型确实想调用，只是参数不完整
-             * 或用了不认识的形式。当作最终回答收尾，但要把工具块剔掉，否则
-             * 界面上会出现原始 JSON 片段。index 按轮次偏移。
+             * 判断这一轮是工具调用还是最终回答。
+             *
+             * 依据是内容块的类型，而不是缓冲区大小或 stop_reason：
+             * - 出现 `text` 块 → 确定是最终回答，立刻转流式（首字延迟 = 思考时间，
+             *   这是推理模型本来就有的等待，不该额外放大）；
+             * - 出现 `tool_use` 块 → 工具轮，整轮丢弃（模型在酝酿参数，不该显示）；
+             * - 只有 `thinking` → 还判断不了，继续缓冲。
+             *
+             * 之前用 128KB 的静默窗口兜底，导致正常长度的回答永远攒不到阈值、
+             * 整段吐出，流式完全消失——这就是那个问题的根因。
              */
-            const shift = round * ROUND_INDEX_STRIDE
-            push(shiftSSEIndexes(stripToolBlocks(pending + rest), shift))
-            break
+            let full = ''
+            /** 尚未推送的内容；确定是最终回答时先整段推出，之后逐块透传 */
+            let pending = ''
+            let streaming = false
+            let hasToolSignal = false
+            let decided = false
+
+            /** 把攒下的内容推出去，之后转为逐块透传 */
+            const startStreaming = () => {
+              if (streaming) {
+                return
+              }
+              streaming = true
+              if (pending !== '') {
+                push(shiftSSEIndexes(pending, round * ROUND_INDEX_STRIDE))
+                pending = ''
+              }
+            }
+
+            while (!decided) {
+              const { done, value } = await reader.read()
+              if (done) {
+                break
+              }
+              const chunk = decoder.decode(value, { stream: true })
+              full += chunk
+              pending += chunk
+
+              const verdict = inspectChunk(full, false)
+              if (verdict === 'tool') {
+                hasToolSignal = true
+                decided = true
+                break
+              }
+              if (verdict === 'text') {
+                // 最终回答：立刻恢复流式
+                decided = true
+                startStreaming()
+                break
+              }
+              if (verdict === 'final') {
+                decided = true
+                break
+              }
+              // 已经开始流式就一直推
+              if (streaming && pending !== '') {
+                push(shiftSSEIndexes(pending, round * ROUND_INDEX_STRIDE))
+                pending = ''
+              }
+            }
+
+            // 最后一轮强制不再给工具：即便模型还想调，也按最终回答处理
+            if (!hasToolSignal || lastRound || !decided) {
+              const shift = round * ROUND_INDEX_STRIDE
+              // 还没开始流式：这一轮要么是纯思考结尾，要么判定失败，整轮过滤后推出
+              if (!streaming) {
+                let tail = pending
+                for (;;) {
+                  const { done, value } = await reader.read()
+                  if (done) {
+                    break
+                  }
+                  tail += decoder.decode(value, { stream: true })
+                }
+                push(shiftSSEIndexes(stripToolBlocks(tail), shift))
+              } else {
+                // 已经在流式：剩余部分直接透传
+                for (;;) {
+                  const { done, value } = await reader.read()
+                  if (done) {
+                    break
+                  }
+                  push(shiftSSEIndexes(decoder.decode(value, { stream: true }), shift))
+                }
+              }
+              reader.releaseLock()
+              break
+            }
+
+            // 工具轮：读完剩余内容（不推给前端，那是模型在酝酿参数）
+            let rest = ''
+            for (;;) {
+              const { done, value } = await reader.read()
+              if (done) {
+                break
+              }
+              rest += decoder.decode(value, { stream: true })
+            }
+            reader.releaseLock()
+
+            calls = parseToolRound(full + rest, false)
+            if (calls.length === 0) {
+              /**
+               * 检测到工具信号但解析不出参数：说明模型确实想调用，只是参数不完整
+               * 或用了不认识的形式。当作最终回答收尾，但要把工具块剔掉，否则
+               * 界面上会出现原始 JSON 片段。index 按轮次偏移。
+               */
+              const shift = round * ROUND_INDEX_STRIDE
+              push(shiftSSEIndexes(stripToolBlocks(pending + rest), shift))
+              break
+            }
           }
 
           /**
@@ -748,22 +841,29 @@ const parseToolRound = (
         calls.set(index, current)
       }
     }
-    const all = [...calls.values()].map((c) => ({
-      id: c.id,
-      type: 'function',
-      function: { name: c.name, arguments: c.arguments },
-    }))
-    const result: {
+    const parsedEntries: {
       call: ToolCall
-      openAIToolCalls?: unknown[]
+      toolCallObj: { id: string; type: 'function'; function: { name: string; arguments: string } }
     }[] = []
     for (const call of calls.values()) {
       const parsed = toolCallFromOpenAI({ function: call })
       if (parsed) {
-        result.push({ call: parsed, openAIToolCalls: all })
+        parsedEntries.push({
+          call: parsed,
+          toolCallObj: {
+            id: call.id,
+            type: 'function',
+            function: { name: call.name, arguments: call.arguments },
+          },
+        })
       }
     }
-    return result
+    const all = parsedEntries.slice(0, MAX_PARALLEL).map((entry) => entry.toolCallObj)
+    return parsedEntries.map((entry) => ({
+      call: entry.call,
+      toolUseId: entry.toolCallObj.id || undefined,
+      openAIToolCalls: all,
+    }))
   }
 
   /**
@@ -985,7 +1085,7 @@ export const chatRoutes = ({ db }: { db: DatabaseSync }) => {
       const useNativeSearch = builtin || nativeSearch === true
       const cfg = searchConfig()
       const searchReady = isSearchConfigured(cfg)
-      const fetchReady = cfg.fetchUrl.trim() !== '' && cfg.apiKey.trim() !== ''
+      const fetchReady = isFetchConfigured(cfg)
       /**
        * 是否走我们自己的工具循环。
        *
