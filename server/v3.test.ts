@@ -8,6 +8,8 @@ import { openDatabase, loadSession, saveSession, seedEndpoints } from './db.ts'
 import { inferModelCapabilities } from './modelCapabilities.ts'
 import { chatRoutes } from './routes/chat.ts'
 import { configRoutes } from './routes/config.ts'
+import { toOpenAIBody } from './routes/openai.ts'
+import { DEFAULT_SEARCH_CONFIG, isFetchConfigured, runFetch } from './search.ts'
 import { assertSafeOutboundUrl } from './urlGuard.ts'
 
 type CapturedRequest = {
@@ -22,7 +24,13 @@ const createMockUpstream = async () => {
   let modelsPayload: unknown = { data: [] }
   let streamMode: 'openai' | 'anthropic' = 'openai'
   let redirectOnce = false
+  let searchHits = 0
+  let fetchHits = 0
+  let holdSecondChunk: (() => void) | null = null
+  const queuedToolCalls: Array<{ id: string; name: string; arguments: string }> = []
 
+  let gatePromise: Promise<void> | null = null
+  let resolveGate: (() => void) | null = null
   const server = http.createServer(async (req, res) => {
     let raw = ''
     for await (const chunk of req) {
@@ -56,11 +64,136 @@ const createMockUpstream = async () => {
       return
     }
 
+    if ((req.url ?? '').endsWith('/search')) {
+      searchHits += 1
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          results: [
+            {
+              title: 'DeepChat Search Hit',
+              url: 'https://example.com/hit',
+              snippet: 'Verified search snippet',
+            },
+          ],
+        })
+      )
+      return
+    }
+
+    if ((req.url ?? '').endsWith('/fetch')) {
+      fetchHits += 1
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          title: 'Example Page',
+          content: 'Verified fetched body',
+        })
+      )
+      return
+    }
+
     res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+    const toolCall = queuedToolCalls.shift()
+    if (toolCall) {
+      if (streamMode === 'openai') {
+        res.write(
+          `data: ${JSON.stringify({
+            choices: [
+              {
+                delta: {
+                  role: 'assistant',
+                  tool_calls: [
+                    {
+                      index: 0,
+                      id: toolCall.id,
+                      type: 'function',
+                      function: { name: toolCall.name, arguments: '' },
+                    },
+                  ],
+                },
+              },
+            ],
+          })}\n\n`
+        )
+        res.write(
+          `data: ${JSON.stringify({
+            choices: [
+              {
+                delta: {
+                  tool_calls: [
+                    {
+                      index: 0,
+                      function: { arguments: toolCall.arguments },
+                    },
+                  ],
+                },
+                finish_reason: 'tool_calls',
+              },
+            ],
+          })}\n\n`
+        )
+        res.write('data: [DONE]\n\n')
+      } else {
+        res.write(
+          `event: message_start\ndata: ${JSON.stringify({
+            type: 'message_start',
+            message: { id: 'msg_tool', usage: { input_tokens: 1, output_tokens: 0 } },
+          })}\n\n`
+        )
+        res.write(
+          `event: content_block_start\ndata: ${JSON.stringify({
+            type: 'content_block_start',
+            index: 0,
+            content_block: { type: 'tool_use', id: toolCall.id, name: toolCall.name, input: {} },
+          })}\n\n`
+        )
+        res.write(
+          `event: content_block_delta\ndata: ${JSON.stringify({
+            type: 'content_block_delta',
+            index: 0,
+            delta: { type: 'input_json_delta', partial_json: toolCall.arguments },
+          })}\n\n`
+        )
+        res.write(
+          `event: content_block_stop\ndata: ${JSON.stringify({
+            type: 'content_block_stop',
+            index: 0,
+          })}\n\n`
+        )
+        res.write(
+          `event: message_delta\ndata: ${JSON.stringify({
+            type: 'message_delta',
+            delta: { stop_reason: 'tool_use' },
+            usage: { output_tokens: 1 },
+          })}\n\n`
+        )
+        res.write(`event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`)
+      }
+      res.end()
+      return
+    }
+
     if (streamMode === 'openai') {
       res.write(
         `data: ${JSON.stringify({
-          choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }],
+          choices: [{ delta: { content: 'final ' } }],
+        })}\n\n`
+      )
+      if (holdSecondChunk) {
+        await new Promise<void>((resolve) => {
+          const release = holdSecondChunk
+          holdSecondChunk = null
+          if (release) {
+            release()
+          }
+          // Wait for caller to observe first chunk via setIncrementalGate
+          gatePromise?.then(resolve)
+        })
+      }
+      res.write(
+        `data: ${JSON.stringify({
+          choices: [{ delta: { content: 'answer' }, finish_reason: 'stop' }],
           usage: { prompt_tokens: 1, completion_tokens: 1 },
         })}\n\n`
       )
@@ -83,7 +216,7 @@ const createMockUpstream = async () => {
         `event: content_block_delta\ndata: ${JSON.stringify({
           type: 'content_block_delta',
           index: 0,
-          delta: { type: 'text_delta', text: 'ok' },
+          delta: { type: 'text_delta', text: 'final answer' },
         })}\n\n`
       )
       res.write(
@@ -109,6 +242,34 @@ const createMockUpstream = async () => {
   return {
     origin: `http://127.0.0.1:${address.port}`,
     captured,
+    getSearchHits: () => searchHits,
+    getFetchHits: () => fetchHits,
+    resetCounters: () => {
+      captured.length = 0
+      searchHits = 0
+      fetchHits = 0
+      queuedToolCalls.length = 0
+      holdSecondChunk = null
+      gatePromise = null
+      resolveGate = null
+    },
+    armIncrementalGate: () => {
+      let firstChunkSeen!: () => void
+      const seenPromise = new Promise<void>((r) => {
+        firstChunkSeen = r
+      })
+      gatePromise = new Promise<void>((r) => {
+        resolveGate = r
+      })
+      holdSecondChunk = firstChunkSeen
+      return {
+        waitForUpstreamFirstChunk: () => seenPromise,
+        releaseSecondChunk: () => resolveGate?.(),
+      }
+    },
+    enqueueToolCall: (call: { id: string; name: string; arguments: string }) => {
+      queuedToolCalls.push(call)
+    },
     setModelsPayload: (value: unknown) => {
       modelsPayload = value
     },
@@ -500,6 +661,273 @@ test('Tasks 1, 2, 3 & v1/v2 security: mock-upstream capture + DB persistence', a
     delete process.env.DEEPCHAT_ALLOW_LOOPBACK_HTTP
     await assert.rejects(() => assertSafeOutboundUrl('http://127.0.0.1:8080', 'origin'))
     await assert.rejects(() => assertSafeOutboundUrl('https://169.254.169.254', 'origin'))
+
+    db.close()
+  } finally {
+    if (previousLoopback === undefined) {
+      delete process.env.DEEPCHAT_ALLOW_LOOPBACK_HTTP
+    } else {
+      process.env.DEEPCHAT_ALLOW_LOOPBACK_HTTP = previousLoopback
+    }
+    await upstream.close()
+    rmSync(tempDir, { recursive: true, force: true })
+  }
+})
+
+test('OpenAI & Anthropic tool loop + Bug 1-4 regressions', async () => {
+  const previousLoopback = process.env.DEEPCHAT_ALLOW_LOOPBACK_HTTP
+  process.env.DEEPCHAT_ALLOW_LOOPBACK_HTTP = '1'
+  const tempDir = mkdtempSync(path.join(os.tmpdir(), 'deepchat-tools-'))
+  const upstream = await createMockUpstream()
+  try {
+    const db = openDatabase(path.join(tempDir, 'chat.db'))
+    seedEndpoints(db, { apiOrigin: upstream.origin, deepseekApiKey: 'builtin-key' })
+    const config = configRoutes({ db })
+    const chat = chatRoutes({ db })
+
+    // Bug 1 unit check: toOpenAIBody forwards tools and tool_choice when set
+    const forwarded = toOpenAIBody(
+      { model: 'gpt-5', system: '', messages: [{ role: 'user', content: 'hi' }] },
+      {
+        model: 'gpt-5',
+        tools: [{ type: 'function', function: { name: 'search_web', parameters: {} } }],
+        tool_choice: 'auto',
+      }
+    )
+    assert.deepEqual(forwarded.tools, [
+      { type: 'function', function: { name: 'search_web', parameters: {} } },
+    ])
+    assert.equal(forwarded.tool_choice, 'auto')
+
+    await config.saveEndpoint(
+      makeJsonRequest({
+        id: 'ep-openai',
+        name: 'Custom OpenAI',
+        origin: upstream.origin,
+        apiKey: 'secret-key',
+        dialect: 'openai',
+        capabilities: {},
+      })
+    )
+    await config.saveEndpoint(
+      makeJsonRequest({
+        id: 'ep-anthropic',
+        name: 'Custom Anthropic',
+        origin: upstream.origin,
+        apiKey: 'secret-key',
+        dialect: 'anthropic',
+        capabilities: {},
+      })
+    )
+    await config.saveModel(
+      makeJsonRequest({
+        id: 'm-openai',
+        endpointId: 'ep-openai',
+        name: 'OpenAI Model',
+        model: 'gpt-5',
+        inputTypes: ['text'],
+        maxContext: 256_000,
+        maxOutput: 16_384,
+        reasoning: {},
+        nativeSearch: false,
+        enabled: true,
+      })
+    )
+    await config.saveModel(
+      makeJsonRequest({
+        id: 'm-anthropic',
+        endpointId: 'ep-anthropic',
+        name: 'Anthropic Model',
+        model: 'claude-opus-5-6',
+        inputTypes: ['text'],
+        maxContext: 200_000,
+        maxOutput: 32_000,
+        reasoning: {},
+        nativeSearch: false,
+        enabled: true,
+      })
+    )
+    await config.putSetting(
+      makeJsonRequest({
+        key: 'search.config',
+        value: JSON.stringify({
+          ...DEFAULT_SEARCH_CONFIG,
+          enabled: true,
+          url: `${upstream.origin}/search`,
+          fetchUrl: `${upstream.origin}/fetch`,
+          apiKey: 'search-key',
+        }),
+      })
+    )
+
+    const sendChat = async (modelId: string, model: string, search: boolean) => {
+      const resp = await chat.proxy(
+        makeJsonRequest({
+          modelId,
+          model,
+          system: 'You are helpful.',
+          messages: [{ role: 'user', content: 'What is the latest?' }],
+          tools: [
+            { type: 'deepseek_read_url', name: 'deepseek_read_url' },
+            ...(search ? [{ type: 'deepseek_web_search', name: 'deepseek_web_search' }] : []),
+          ],
+          ...(search ? { search: true } : {}),
+        }),
+        modelId
+      )
+      return await resp.text()
+    }
+
+    // 1 & 2. OpenAI dialect, search on, service configured:
+    // round 1 declares search_web + read_url, emits tool_call -> server hits /search once ->
+    // round 2 sends assistant.tool_calls + role:"tool" with matching tool_call_id ->
+    // UI stream contains server_tool_use + web_search_tool_result + final answer + message_stop
+    upstream.resetCounters()
+    upstream.setStreamMode('openai')
+    upstream.enqueueToolCall({
+      id: 'call_openai_1',
+      name: 'search_web',
+      arguments: '{"query":"deepchat"}',
+    })
+    const openaiStream = await sendChat('m-openai', 'gpt-5', true)
+    const openaiModelCalls = upstream.captured.filter((r) => r.url.endsWith('/chat/completions'))
+    assert.equal(openaiModelCalls.length, 2)
+    assert.equal(upstream.getSearchHits(), 1)
+
+    const openaiR1Tools = (openaiModelCalls[0].body?.tools ?? []) as Array<{
+      type?: string
+      function?: { name?: string }
+    }>
+    assert.deepEqual(
+      openaiR1Tools.map((t) => t.function?.name),
+      ['search_web', 'read_url']
+    )
+    const openaiR1Msgs = (openaiModelCalls[0].body?.messages ?? []) as Array<{ role: string }>
+    assert.deepEqual(
+      openaiR1Msgs.map((m) => m.role),
+      ['system', 'user']
+    )
+
+    const openaiR2Msgs = openaiModelCalls[1].body?.messages as Array<Record<string, unknown>>
+    assert.deepEqual(
+      openaiR2Msgs.map((m) => m.role),
+      ['system', 'user', 'assistant', 'tool']
+    )
+    const assistantMsg = openaiR2Msgs[2]
+    const assistantCalls = assistantMsg.tool_calls as Array<{ id: string }>
+    assert.equal(assistantCalls[0]?.id, 'call_openai_1')
+    assert.equal(openaiR2Msgs[3].tool_call_id, 'call_openai_1')
+    assert.match(String(openaiR2Msgs[3].content), /DeepChat Search Hit/)
+
+    assert.match(openaiStream, /"type":"server_tool_use"/)
+    assert.match(openaiStream, /"type":"web_search_tool_result"/)
+    assert.match(openaiStream, /final/)
+    assert.match(openaiStream, /answer/)
+    assert.match(openaiStream, /"type":"message_stop"/)
+
+    // Verify incremental streaming on OpenAI tool loop: first text delta arrives before second chunk is released
+    upstream.resetCounters()
+    upstream.setStreamMode('openai')
+    const gate = upstream.armIncrementalGate()
+    const streamResp = await chat.proxy(
+      makeJsonRequest({
+        modelId: 'm-openai',
+        model: 'gpt-5',
+        system: 'You are helpful.',
+        messages: [{ role: 'user', content: 'Stream test' }],
+        tools: [
+          { type: 'deepseek_read_url', name: 'deepseek_read_url' },
+          { type: 'deepseek_web_search', name: 'deepseek_web_search' },
+        ],
+        search: true,
+      }),
+      'm-openai'
+    )
+    assert.ok(streamResp.body)
+    const reader = streamResp.body.getReader()
+    const dec = new TextDecoder()
+    await gate.waitForUpstreamFirstChunk()
+    let earlyText = ''
+    while (!earlyText.includes('final ')) {
+      const { done, value } = await reader.read()
+      if (done) {
+        break
+      }
+      earlyText += dec.decode(value, { stream: true })
+    }
+    assert.match(earlyText, /final /)
+    assert.equal(earlyText.includes('answer'), false)
+    gate.releaseSecondChunk()
+    let remaining = ''
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) {
+        break
+      }
+      remaining += dec.decode(value, { stream: true })
+    }
+    assert.match(remaining, /answer/)
+    assert.match(remaining, /"type":"message_stop"/)
+
+    // Verify Anthropic dialect tool loop parity
+    upstream.resetCounters()
+    upstream.setStreamMode('anthropic')
+    upstream.enqueueToolCall({
+      id: 'toolu_anth_1',
+      name: 'search_web',
+      arguments: '{"query":"deepchat"}',
+    })
+    const anthStream = await sendChat('m-anthropic', 'claude-opus-5-6', true)
+    const anthModelCalls = upstream.captured.filter((r) => r.url.endsWith('/messages'))
+    assert.equal(anthModelCalls.length, 2)
+    assert.equal(upstream.getSearchHits(), 1)
+    const anthR2Msgs = anthModelCalls[1].body?.messages as Array<{ role: string }>
+    assert.deepEqual(
+      anthR2Msgs.map((m) => m.role),
+      ['user', 'assistant', 'user']
+    )
+    assert.match(anthStream, /"type":"server_tool_use"/)
+    assert.match(anthStream, /final answer/)
+    assert.match(anthStream, /"type":"message_stop"/)
+
+    // 4. Toggle off -> no tools key on either dialect
+    upstream.resetCounters()
+    upstream.setStreamMode('openai')
+    await sendChat('m-openai', 'gpt-5', false)
+    assert.equal('tools' in (upstream.captured[0].body ?? {}), false)
+
+    upstream.resetCounters()
+    upstream.setStreamMode('anthropic')
+    await sendChat('m-anthropic', 'claude-opus-5-6', false)
+    assert.equal('tools' in (upstream.captured[0].body ?? {}), false)
+
+    // 3. Bug 4: search service enabled:false with fetchUrl + apiKey still set ->
+    // no tools key on either dialect, and runFetch rejects
+    const disabledCfg = {
+      ...DEFAULT_SEARCH_CONFIG,
+      enabled: false,
+      url: `${upstream.origin}/search`,
+      fetchUrl: `${upstream.origin}/fetch`,
+      apiKey: 'search-key',
+    }
+    assert.equal(isFetchConfigured(disabledCfg), false)
+    await assert.rejects(() => runFetch(disabledCfg, 'https://example.com'))
+
+    await config.putSetting(
+      makeJsonRequest({
+        key: 'search.config',
+        value: JSON.stringify(disabledCfg),
+      })
+    )
+    upstream.resetCounters()
+    upstream.setStreamMode('openai')
+    await sendChat('m-openai', 'gpt-5', true)
+    assert.equal('tools' in (upstream.captured[0].body ?? {}), false)
+
+    upstream.resetCounters()
+    upstream.setStreamMode('anthropic')
+    await sendChat('m-anthropic', 'claude-opus-5-6', true)
+    assert.equal('tools' in (upstream.captured[0].body ?? {}), false)
 
     db.close()
   } finally {
